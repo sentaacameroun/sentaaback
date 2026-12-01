@@ -17,6 +17,8 @@ from pathlib import Path
 from celery.schedules import crontab
 from dotenv import load_dotenv
 
+from back_sentaa.admin_ui import UNFOLD  # noqa: F401  (lu par django-unfold)
+
 load_dotenv()
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -41,7 +43,8 @@ ALLOWED_HOSTS = os.getenv("ALLOWED_HOSTS", "sentaaback.onrender.com,localhost").
 # Application definition
 
 INSTALLED_APPS = [
-    "jazzmin",
+    # django-unfold doit précéder django.contrib.admin (surcharge de ses templates).
+    "unfold",
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
@@ -95,7 +98,7 @@ ROOT_URLCONF = "back_sentaa.urls"
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",
-        "DIRS": [],
+        "DIRS": [BASE_DIR / "templates"],
         "APP_DIRS": True,
         "OPTIONS": {
             "context_processors": [
@@ -203,6 +206,9 @@ COLLECT_RECONCILIATION_MAX_ATTEMPTS = int(
 )
 
 AUTH_USER_MODEL = "users.User"
+# Destination après connexion à l'admin : le formulaire django-unfold ne transmet pas
+# `next`, Django se rabattrait sur /accounts/profile/ (404). L'API (JWT) n'est pas concernée.
+LOGIN_REDIRECT_URL = "admin:index"
 
 # django-axes protège le formulaire de connexion Django admin (via authenticate()) contre le
 # brute-force. Le flux OTP de l'API (custom, pas d'appel à authenticate()) est protégé séparément
@@ -271,65 +277,6 @@ DATABASES = {
         "CONN_MAX_AGE": 60,
     }
 }
-
-JAZZMIN_SETTINGS = {
-    # Titres et branding
-    "site_title": "Senta'a Admin",
-    "site_header": "Senta'a",
-    "site_brand": "Senta'a Dashboard",
-    "site_logo": "img/logo_sentaa.png",
-    "login_logo": "img/logo_sentaa.png",
-    "site_logo_classes": "img-circle elevation-3",
-    "welcome_sign": "Bienvenue sur le portail Senta'a",
-    "copyright": "Senta'a Ltd",
-    "search_model": ["users.User", "marketplace.Listing"],
-    "user_avatar": None,
-    # Interface
-    "show_sidebar": True,
-    "navigation_expanded": True,
-    "hide_apps": [],
-    "hide_models": [],
-    # Icônes
-    "icons": {
-        "users.User": "fas fa-user-shield",
-        "users.Group": "fas fa-users-cog",
-        "marketplace.Listing": "fas fa-store",
-        "escrow.Order": "fas fa-wallet",
-        "jobs.JobOffer": "fas fa-briefcase",
-        "auth": "fas fa-lock",
-        "admin.LogEntry": "fas fa-history",
-    },
-    # Permet d'afficher/masquer le mot de passe
-    "show_ui_builder": False,
-    "changeform_format": "horizontal_tabs",
-    "related_modal_active": True,
-    # Amélioration des messages d'erreur
-    # chemins mis à jour après réorganisation des fichiers statiques
-    "custom_css": "css/admin_custom.css",
-    "custom_js": "js/admin_custom.js",
-}
-
-JAZZMIN_UI_TWEAKS = {
-    "theme": "flatly",
-    "dark_mode_theme": None,  # Désactive le thème sombre
-    "default_theme_mode": "light",
-    # Couleurs Senta'a
-    "brand_colour": "navbar-white",  # Fond blanc pour le logo
-    "accent": "accent-success",  # Vert pour les focus
-    # Navbar : on passe en LIGHT
-    "navbar": "navbar-white navbar-light",
-    "no_navbar_border": False,
-    # Sidebar : on passe en LIGHT
-    "sidebar": "sidebar-light-success",  # "light" au lieu de "dark"
-    "sidebar_nav_child_indent": True,
-    "sidebar_nav_flat_style": True,
-    "theme_switcher": False,  # On cache le bouton lune/soleil
-    "button_classes": {
-        "primary": "btn-outline-primary",
-        "success": "btn-success",
-    },
-}
-
 
 # Password validation
 # https://docs.djangoproject.com/en/6.0/ref/settings/#auth-password-validators
@@ -406,9 +353,8 @@ AWS_S3_ENDPOINT_URL = os.getenv(
 AWS_DEFAULT_ACL = None
 AWS_S3_FILE_OVERWRITE = False
 
-# django-jazzmin embarque un vendor bootstrap.bundle.min.js qui référence un .map absent du
-# package. La variante "Manifest" de whitenoise resserre les références lors du collectstatic
-# et échoue dessus ; la variante "Compressed" (sans hash de contenu, juste gzip/brotli) l'évite.
+# Variante "Compressed" (gzip/brotli, sans hash de contenu) : la variante "Manifest" échoue
+# au collectstatic dès qu'un asset tiers référence un .map absent de son package.
 STORAGES = {
     "staticfiles": {
         "BACKEND": "whitenoise.storage.CompressedStaticFilesStorage",

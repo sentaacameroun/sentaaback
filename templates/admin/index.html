@@ -1,0 +1,196 @@
+{% extends "admin/base.html" %}
+
+{% load i18n %}
+
+{% block title %}Tableau de bord | {{ site_title }}{% endblock %}
+
+{% block branding %}
+    {% include "unfold/helpers/site_branding.html" %}
+{% endblock %}
+
+{% block content_title %}Tableau de bord{% endblock %}
+
+{% block is_fullwidth %}1{% endblock %}
+
+{% block content %}
+<div class="sd-root">
+    <div class="sd-panel">
+        <header class="sd-heading">
+            <div>
+                <h2 class="sd-title">Tableau de bord</h2>
+                <p class="sd-subtitle">Suivez les commandes, les livraisons et les fonds de Senta'a.</p>
+            </div>
+            <div class="sd-actions">
+                {% if dashboard.add_listing_url %}
+                    <a class="sd-btn sd-btn-primary" href="{{ dashboard.add_listing_url }}">
+                        <span class="material-symbols-outlined">add</span> Nouvelle annonce
+                    </a>
+                {% endif %}
+                {% if dashboard.orders_url %}
+                    <a class="sd-btn sd-btn-outline" href="{{ dashboard.orders_url }}">Voir les commandes</a>
+                {% endif %}
+            </div>
+        </header>
+
+        <div class="sd-grid">
+            {% for kpi in dashboard.kpis %}
+                <a class="sd-card sd-kpi {% if kpi.featured %}sd-kpi-featured{% endif %}" href="{{ kpi.url }}">
+                    <span class="sd-card-head">
+                        <span class="sd-card-title">{{ kpi.title }}</span>
+                        <span class="sd-round"><span class="material-symbols-outlined">north_east</span></span>
+                    </span>
+                    <span class="sd-kpi-value">{{ kpi.value }}</span>
+                    <span class="sd-kpi-note">
+                        {% if kpi.delta is not None %}<span class="sd-delta">+{{ kpi.delta }}</span>{% endif %}
+                        {{ kpi.note }}
+                    </span>
+                </a>
+            {% endfor %}
+
+            {% if dashboard.activity %}
+                <section class="sd-card sd-chart sd-span-2">
+                    <div class="sd-card-head">
+                        <h3 class="sd-card-title">Commandes sur 7 jours</h3>
+                        <span class="sd-muted">{{ dashboard.activity.total }} au total</span>
+                    </div>
+                    <ol class="sd-bars">
+                        {% for bar in dashboard.activity.bars %}
+                            <li title="{{ bar.date|date:'d/m/Y' }} : {{ bar.count }}">
+                                <span class="sd-bar-track">
+                                    <span class="sd-bar-value">{{ bar.count }}</span>
+                                    <span class="sd-bar sd-bar-{{ bar.tone }}" style="height: {{ bar.height }}%"></span>
+                                </span>
+                                <span class="sd-bar-label">{{ bar.label }}</span>
+                            </li>
+                        {% endfor %}
+                    </ol>
+                </section>
+            {% endif %}
+
+            <section class="sd-card sd-stack">
+                <h3 class="sd-card-title">À traiter</h3>
+                {% with first=dashboard.todo.0 %}
+                    {% if first %}
+                        <div>
+                            <p class="sd-todo-title">{{ first.title }} ({{ first.count }})</p>
+                            <p class="sd-muted">{{ first.detail }}</p>
+                        </div>
+                        {% for item in dashboard.todo|slice:"1:" %}
+                            <a class="sd-todo-line" href="{{ item.url }}">
+                                <span>{{ item.title }}</span><strong>{{ item.count }}</strong>
+                            </a>
+                        {% endfor %}
+                        <a class="sd-btn sd-btn-primary sd-btn-block" href="{{ first.url }}">
+                            <span class="material-symbols-outlined">task_alt</span> Traiter maintenant
+                        </a>
+                    {% else %}
+                        <div>
+                            <p class="sd-todo-title">Rien d'urgent</p>
+                            <p class="sd-muted">Aucune intervention en attente.</p>
+                        </div>
+                    {% endif %}
+                {% endwith %}
+            </section>
+
+            {% if dashboard.listings_url %}
+                <section class="sd-card">
+                    <div class="sd-card-head">
+                        <h3 class="sd-card-title">Dernières annonces</h3>
+                        <a class="sd-pill" href="{{ dashboard.listings_url }}">Tout voir</a>
+                    </div>
+                    <ul class="sd-list">
+                        {% for listing in dashboard.listings %}
+                            <li>
+                                <a class="sd-row" href="{{ listing.url }}">
+                                    <span class="sd-icon"><span class="material-symbols-outlined">sell</span></span>
+                                    <span class="sd-row-text">
+                                        <span class="sd-row-title">{{ listing.title }}</span>
+                                        <span class="sd-muted">{{ listing.price }} · {{ listing.city }}</span>
+                                    </span>
+                                </a>
+                            </li>
+                        {% empty %}
+                            <li class="sd-muted">Aucune annonce pour le moment.</li>
+                        {% endfor %}
+                    </ul>
+                </section>
+            {% endif %}
+
+            {% if dashboard.deliveries_url %}
+                <section class="sd-card sd-span-2">
+                    <div class="sd-card-head">
+                        <h3 class="sd-card-title">Livraisons récentes</h3>
+                        <a class="sd-pill" href="{{ dashboard.deliveries_url }}">Tout voir</a>
+                    </div>
+                    <ul class="sd-list">
+                        {% for delivery in dashboard.deliveries %}
+                            <li>
+                                <a class="sd-row" href="{{ delivery.url }}">
+                                    <span class="sd-avatar">{{ delivery.initials }}</span>
+                                    <span class="sd-row-text">
+                                        <span class="sd-row-title">{{ delivery.courier }}</span>
+                                        <span class="sd-muted">Colis {{ delivery.tracking_number }}</span>
+                                    </span>
+                                    <span class="sd-chip sd-chip-{{ delivery.tone }}">{{ delivery.status }}</span>
+                                </a>
+                            </li>
+                        {% empty %}
+                            <li class="sd-muted">Aucune livraison pour le moment.</li>
+                        {% endfor %}
+                    </ul>
+                </section>
+            {% endif %}
+
+            {% with progress=dashboard.progress %}
+                {% if progress %}
+                    <section class="sd-card sd-stack">
+                        <h3 class="sd-card-title">Avancement des commandes</h3>
+                        <div class="sd-gauge">
+                            <svg viewBox="0 0 220 125" role="img" aria-label="{{ progress.percent }} % des commandes sont terminées">
+                                <defs>
+                                    <pattern id="sd-hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+                                        <rect class="sd-hatch-bg" width="7" height="7"/>
+                                        <line class="sd-hatch-line" x1="0" y1="0" x2="0" y2="7" stroke-width="4"/>
+                                    </pattern>
+                                </defs>
+                                <path class="sd-arc sd-arc-track" d="M 25 110 A 85 85 0 0 1 195 110" pathLength="100"/>
+                                {% if progress.pending_arc %}
+                                    <path class="sd-arc" stroke="url(#sd-hatch)" d="M 25 110 A 85 85 0 0 1 195 110" pathLength="100" stroke-dasharray="{{ progress.pending_arc }} 200"/>
+                                {% endif %}
+                                {% if progress.in_progress_arc %}
+                                    <path class="sd-arc sd-arc-progress" d="M 25 110 A 85 85 0 0 1 195 110" pathLength="100" stroke-dasharray="{{ progress.in_progress_arc }} 200"/>
+                                {% endif %}
+                                {% if progress.completed_arc %}
+                                    <path class="sd-arc sd-arc-completed" d="M 25 110 A 85 85 0 0 1 195 110" pathLength="100" stroke-dasharray="{{ progress.completed_arc }} 200"/>
+                                {% endif %}
+                            </svg>
+                            <div class="sd-gauge-label">
+                                <strong>{{ progress.percent }}%</strong>
+                                <span>Terminées</span>
+                            </div>
+                        </div>
+                        <ul class="sd-legend">
+                            <li><span class="sd-dot sd-dot-completed"></span>Terminées</li>
+                            <li><span class="sd-dot sd-dot-progress"></span>En cours</li>
+                            <li><span class="sd-dot sd-dot-pending"></span>En attente</li>
+                            {% if progress.other %}
+                                <li><span class="sd-dot sd-dot-other"></span>Litige ou remboursée</li>
+                            {% endif %}
+                        </ul>
+                    </section>
+                {% endif %}
+            {% endwith %}
+
+            {% if dashboard.held %}
+                <a class="sd-card sd-funds" href="{{ dashboard.held.url }}">
+                    <span class="sd-card-title">Fonds en séquestre</span>
+                    <span class="sd-funds-amount">{{ dashboard.held.amount }}</span>
+                    <span class="sd-funds-note">
+                        {{ dashboard.held.count }} commande{{ dashboard.held.count|pluralize }} payée{{ dashboard.held.count|pluralize }}, litiges inclus
+                    </span>
+                </a>
+            {% endif %}
+        </div>
+    </div>
+</div>
+{% endblock %}

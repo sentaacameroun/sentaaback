@@ -19,10 +19,11 @@ django-cors-headers==4.9.0
 django-environ==0.13.0
 django-extensions==4.1
 django-filter==25.1
-django-jazzmin==3.0.3
 django-phonenumber-field==8.4.0
 django-redis==6.0.0
 django-storages==1.14.6
+# 0.90.x : dernière série compatible Django 5.0 (les suivantes exigent Django 5.2).
+django-unfold==0.90.0
 djangorestframework==3.16.1
 djangorestframework_simplejwt==5.5.1
 drf-spectacular==0.29.0

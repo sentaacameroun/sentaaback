@@ -437,3 +437,25 @@ questions seul — elles doivent être posées explicitement au développeur.
 - Pas de health check applicatif ni d'APM/Sentry.
 - I/O tierce synchrone dans les vues (OTP, paiement, upload) — à déporter
   vers Celery pour la robustesse sous latence tierce.
+
+## Hors plan — Refonte UI de l'admin (branche `feat/admin-ui`)
+Jazzmin remplacé par `django-unfold` 0.90.0, tableau de bord sur mesure
+(`back_sentaa/dashboard.py`, `templates/`, `static/css/sentaa_admin.css`). Aucune
+permission ni logique métier modifiée. Tests : `back_sentaa/tests.py`.
+Ajouté ensuite : mode sombre (Clair / Sombre / Système), listes en Tableau, Compact,
+Cartes ou Grille (`static/js/sentaa_views.js`). Les surcharges de `templates/unfold/` et les
+accroches du script sont à revérifier à chaque montée de version d'Unfold.
+
+Constats faits pendant la refonte, **antérieurs à celle-ci et non corrigés** (hors scope) :
+- [ ] **Règle #5 non respectée dans l'admin** : `OrderAdmin` et `PaymentTransactionAdmin`
+      autorisent la suppression (`PROTECT` ne bloque que les commandes ayant des
+      transactions ; une transaction elle-même reste supprimable).
+- [ ] **Règle #3 contournable** : `Order.status` (et `Delivery.status`) est modifiable à la
+      main dans l'admin, sans passer par `OrderLifecycleService`.
+- [ ] **Élévation de privilèges** : un compte staff ayant `change_user` peut s'attribuer
+      `is_superuser`. Les groupes/permissions ne sont par ailleurs pas modifiables depuis
+      la fiche utilisateur.
+- [ ] Django 5.0 n'est plus maintenu. Passer à 5.2 LTS permettrait de supprimer le correctif
+      `_flatten_context` (`common/admin.py`) et de suivre les versions récentes d'Unfold.
+- [ ] Libellés en anglais dans l'admin : champs de modèles sans `verbose_name` (migrations
+      nécessaires) et quelques textes d'Unfold, livré sans traduction.
