@@ -1,10 +1,11 @@
 from django.contrib import admin
 
+from common.admin import SentaaModelAdmin
 from notifications.models import DeviceToken
 
 
 @admin.register(DeviceToken)
-class DeviceTokenAdmin(admin.ModelAdmin):
+class DeviceTokenAdmin(SentaaModelAdmin):
     list_display = (
         "user",
         "platform",

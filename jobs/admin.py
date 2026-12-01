@@ -1,5 +1,8 @@
 from django.contrib import admin
 from django.utils.html import format_html
+from unfold.decorators import display
+
+from common.admin import SentaaModelAdmin
 
 from .models import JobApplication
 from .models import JobOffer
@@ -7,7 +10,7 @@ from .models import JobOfferFavorite
 
 
 @admin.register(JobOffer)
-class JobOfferAdmin(admin.ModelAdmin):
+class JobOfferAdmin(SentaaModelAdmin):
     list_display = (
         "title",
         "company_name",
@@ -26,8 +29,8 @@ class JobOfferAdmin(admin.ModelAdmin):
 
 
 @admin.register(JobApplication)
-class JobApplicationAdmin(admin.ModelAdmin):
-    list_display = ("job", "applicant", "status", "applied_at")
+class JobApplicationAdmin(SentaaModelAdmin):
+    list_display = ("job_title", "applicant", "status_label", "applied_at")
     list_filter = ("status",)
 
     def cv_link(self, obj):
@@ -39,8 +42,29 @@ class JobApplicationAdmin(admin.ModelAdmin):
 
     readonly_fields = ("applied_at",)
 
+    @display(description="Offre", ordering="job__title")
+    def job_title(self, obj):
+        return obj.job.title
+
+    @display(
+        description="Statut",
+        ordering="status",
+        label={
+            "pending": "warning",
+            "reviewed": "info",
+            "accepted": "success",
+            "rejected": "danger",
+        },
+    )
+    def status_label(self, obj):
+        return obj.status, obj.get_status_display()
+
 
 @admin.register(JobOfferFavorite)
-class JobOfferFavoriteAdmin(admin.ModelAdmin):
-    list_display = ("user", "job", "created_at")
+class JobOfferFavoriteAdmin(SentaaModelAdmin):
+    list_display = ("user", "job_title", "created_at")
     readonly_fields = ("user", "job", "created_at")
+
+    @display(description="Offre", ordering="job__title")
+    def job_title(self, obj):
+        return obj.job.title

@@ -1,0 +1,24 @@
+{% comment %}
+    Surcharge de unfold/helpers/theme_switch_dropdown.html (django-unfold 0.90) : libellés
+    en français. Utilisé par l'en-tête et par la page de connexion. `adminTheme` est la
+    variable Alpine d'Unfold, mémorisée dans le navigateur.
+{% endcomment %}
+{% if not theme %}
+    <div class="sd-theme" x-data="{ openTheme: false }">
+        <button type="button" title="Thème" aria-label="Choisir le thème" x-on:click="openTheme = !openTheme" x-bind:aria-expanded="openTheme">
+            <span class="material-symbols-outlined" aria-hidden="true" x-text="adminTheme == 'dark' ? 'dark_mode' : adminTheme == 'light' ? 'light_mode' : 'computer'">computer</span>
+        </button>
+
+        <nav x-cloak x-show="openTheme" x-transition x-on:click.outside="openTheme = false" x-on:keydown.escape.window="openTheme = false">
+            <button type="button" data-theme-choice="light" x-on:click="adminTheme = 'light'; openTheme = false" x-bind:aria-pressed="adminTheme == 'light'">
+                <span class="material-symbols-outlined" aria-hidden="true">light_mode</span> Clair
+            </button>
+            <button type="button" data-theme-choice="dark" x-on:click="adminTheme = 'dark'; openTheme = false" x-bind:aria-pressed="adminTheme == 'dark'">
+                <span class="material-symbols-outlined" aria-hidden="true">dark_mode</span> Sombre
+            </button>
+            <button type="button" data-theme-choice="auto" x-on:click="adminTheme = 'auto'; openTheme = false" x-bind:aria-pressed="adminTheme == 'auto'">
+                <span class="material-symbols-outlined" aria-hidden="true">computer</span> Système
+            </button>
+        </nav>
+    </div>
+{% endif %}

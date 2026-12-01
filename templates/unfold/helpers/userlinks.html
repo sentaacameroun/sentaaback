@@ -1,0 +1,33 @@
+{% comment %}
+    Surcharge de unfold/helpers/userlinks.html (django-unfold 0.90) : ajoute la recherche,
+    le thème et la carte utilisateur dans l'en-tête. À revérifier lors d'une montée de version.
+{% endcomment %}
+{% load unfold %}
+
+<div class="flex flex-row gap-3 items-center ml-auto">
+    {% if environment %}
+        {% include "unfold/helpers/label.html" with text=environment.0 type=environment.1 %}
+    {% endif %}
+
+    <button type="button" class="sd-search" x-data x-on:click="$dispatch('opencommand')" aria-label="Rechercher">
+        <span class="material-symbols-outlined">search</span>
+        <span class="sd-search-text">Rechercher…</span>
+        <kbd class="sd-search-text">Ctrl K</kbd>
+    </button>
+
+    {% include "unfold/helpers/theme_switch_dropdown.html" %}
+
+    {% action_list %}
+
+    {% if nav_global_side %}
+        {{ nav_global_side }}
+    {% endif %}
+
+    <div class="sd-user">
+        <span class="sd-avatar">{{ user.first_name|slice:":1"|upper }}{{ user.last_name|slice:":1"|upper }}</span>
+        <span class="sd-user-text">
+            <strong>{{ user.first_name }} {{ user.last_name }}</strong>
+            <span>{{ user.email|default:user.phone_number }}</span>
+        </span>
+    </div>
+</div>

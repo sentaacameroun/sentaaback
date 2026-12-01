@@ -1,0 +1,21 @@
+{% comment %}
+    Surcharge de unfold/helpers/navigation_user.html (django-unfold 0.90).
+    Le bloc d'origine indexe `get_username.0`, ce qui plante avec un identifiant
+    `PhoneNumber`. Le profil est affiché dans l'en-tête (userlinks.html).
+{% endcomment %}
+<div class="sd-account">
+    <h2>Compte</h2>
+
+    {% if user.has_usable_password %}
+        <a href="{% url 'admin:password_change' %}">
+            <span class="material-symbols-outlined">key</span> Mot de passe
+        </a>
+    {% endif %}
+
+    <form id="logout-form" method="post" action="{% url 'admin:logout' %}">
+        {% csrf_token %}
+        <button type="submit">
+            <span class="material-symbols-outlined">logout</span> Déconnexion
+        </button>
+    </form>
+</div>

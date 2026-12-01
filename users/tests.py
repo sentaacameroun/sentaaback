@@ -2,9 +2,11 @@ import re
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from django.core import mail
 from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -330,6 +332,8 @@ class ApplyCourierTests(APITestCase):
 
         self.client.post("/api/me/apply-courier/")
         request = RequestFactory().post("/administration/users/user/")
+        # L'action applique les droits selon l'utilisateur de la requête.
+        request.user = User(is_staff=True, is_superuser=True)
         request.session = SessionStore()
         request._messages = FallbackStorage(request)
         admin_instance = CustomUserAdmin(User, AdminSite())
@@ -424,3 +428,156 @@ class EmailLoginTests(APITestCase):
         # Aucune IntegrityError : les deux ont email=None (pas ""), autorisé sous la contrainte
         # unique — c'est précisément pourquoi la migration convertit "" en NULL.
         self.assertEqual(User.objects.filter(email__isnull=True).count(), 2)
+
+
+class AdminPrivilegeEscalationTests(TestCase):
+    """Un staff qui gère les utilisateurs ne peut pas s'élever ni prendre un compte staff."""
+
+    def setUp(self):
+        self.superuser = User.objects.create_superuser(
+            "+237699200001", "motdepasse-solide-1", first_name="A", last_name="Root"
+        )
+        self.manager = User.objects.create_user(
+            "+237699200002",
+            "motdepasse-solide-2",
+            first_name="M",
+            last_name="Manager",
+            is_staff=True,
+        )
+        self.manager.user_permissions.set(
+            Permission.objects.filter(
+                codename__in=["view_user", "add_user", "change_user", "delete_user"]
+            )
+        )
+        self.colleague = User.objects.create_user(
+            "+237699200003", first_name="C", last_name="Colleague", is_staff=True
+        )
+        self.member = User.objects.create_user(
+            "+237699200004", first_name="U", last_name="Member"
+        )
+
+    def post_change(self, target, **extra):
+        data = {
+            "phone_number": str(target.phone_number),
+            "first_name": "Modifié",
+            "last_name": target.last_name,
+            "courier_application_status": "none",
+            "is_active": "on",
+            **extra,
+        }
+        return self.client.post(
+            reverse("admin:users_user_change", args=[target.pk]), data
+        )
+
+    def test_staff_cannot_promote_themselves_or_others(self):
+        self.client.force_login(self.manager)
+
+        for target in (self.manager, self.member):
+            with self.subTest(target=target.last_name):
+                response = self.post_change(target, is_staff="on", is_superuser="on")
+
+                self.assertEqual(response.status_code, 302)
+                target.refresh_from_db()
+                self.assertFalse(target.is_superuser)
+                self.assertEqual(target.is_staff, target == self.manager)
+                # La modification ordinaire, elle, passe.
+                self.assertEqual(target.first_name, "Modifié")
+
+    def test_staff_cannot_take_over_another_staff_account(self):
+        self.client.force_login(self.manager)
+
+        for target in (self.superuser, self.colleague):
+            with self.subTest(target=target.last_name):
+                self.assertEqual(self.post_change(target).status_code, 403)
+                password_url = reverse(
+                    "admin:auth_user_password_change", args=[target.pk]
+                )
+                response = self.client.post(
+                    password_url,
+                    {
+                        "password1": "nouveau-mdp-solide-9",
+                        "password2": "nouveau-mdp-solide-9",
+                    },
+                )
+                self.assertEqual(response.status_code, 403)
+                target.refresh_from_db()
+                self.assertFalse(target.check_password("nouveau-mdp-solide-9"))
+
+    def test_staff_cannot_delete_staff_accounts(self):
+        self.client.force_login(self.manager)
+
+        for target in (self.superuser, self.colleague):
+            with self.subTest(target=target.last_name):
+                url = reverse("admin:users_user_delete", args=[target.pk])
+                self.assertEqual(
+                    self.client.post(url, {"post": "yes"}).status_code, 403
+                )
+
+        self.client.post(
+            reverse("admin:users_user_changelist"),
+            {
+                "action": "delete_selected",
+                "_selected_action": [str(self.superuser.pk), str(self.colleague.pk)],
+                "index": "0",
+                "post": "yes",
+            },
+        )
+        self.assertEqual(
+            User.objects.filter(pk__in=[self.superuser.pk, self.colleague.pk]).count(),
+            2,
+        )
+
+    def test_superuser_keeps_full_control(self):
+        self.client.force_login(self.superuser)
+
+        response = self.post_change(self.member, is_staff="on")
+
+        self.assertEqual(response.status_code, 302)
+        self.member.refresh_from_db()
+        self.assertTrue(self.member.is_staff)
+
+    def run_action(self, action, *targets):
+        return self.client.post(
+            reverse("admin:users_user_changelist"),
+            {
+                "action": action,
+                "_selected_action": [str(target.pk) for target in targets],
+                "index": "0",
+            },
+        )
+
+    def test_read_only_staff_cannot_grant_the_courier_role(self):
+        self.manager.user_permissions.set(
+            Permission.objects.filter(codename="view_user")
+        )
+        self.client.force_login(self.manager)
+
+        self.run_action("approve_courier_applications", self.member, self.manager)
+
+        for target in (self.member, self.manager):
+            target.refresh_from_db()
+            self.assertFalse(target.is_courier)
+
+    def test_courier_actions_skip_protected_accounts(self):
+        self.client.force_login(self.manager)
+
+        self.run_action("approve_courier_applications", self.member, self.superuser)
+
+        self.member.refresh_from_db()
+        self.superuser.refresh_from_db()
+        self.assertTrue(self.member.is_courier)
+        self.assertFalse(self.superuser.is_courier)
+
+    def test_read_only_staff_cannot_reject_a_courier_application(self):
+        self.manager.user_permissions.set(
+            Permission.objects.filter(codename="view_user")
+        )
+        User.objects.filter(pk=self.member.pk).update(
+            courier_application_status="pending"
+        )
+        self.client.force_login(self.manager)
+
+        self.run_action("reject_courier_applications", self.member)
+
+        self.member.refresh_from_db()
+        self.assertEqual(self.member.courier_application_status, "pending")
