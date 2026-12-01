@@ -8,6 +8,7 @@ from django.contrib import admin
 from django.contrib.auth.admin import GroupAdmin
 from django.contrib.auth.admin import UserAdmin
 from django.contrib.auth.models import Group
+from django.db.models import Q
 from rest_framework_simplejwt.token_blacklist.admin import BlacklistedTokenAdmin
 from rest_framework_simplejwt.token_blacklist.admin import OutstandingTokenAdmin
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken
@@ -92,6 +93,34 @@ class CustomUserAdmin(UserAdmin, SentaaModelAdmin):
         ("Dates importantes", {"fields": ("last_login", "date_joined")}),
     )
 
+    # Seul un superutilisateur attribue les droits d'accès à l'admin et gère les comptes
+    # staff. Sinon, `change_user` suffirait à devenir superutilisateur, directement ou en
+    # changeant le mot de passe d'un compte plus privilégié.
+    @staticmethod
+    def _is_protected_from(request, obj):
+        return (
+            not request.user.is_superuser
+            and obj is not None
+            and (obj.is_staff or obj.is_superuser)
+        )
+
+    def get_readonly_fields(self, request, obj=None):
+        readonly = super().get_readonly_fields(request, obj)
+        if request.user.is_superuser:
+            return readonly
+        return (*readonly, "is_staff", "is_superuser")
+
+    def has_change_permission(self, request, obj=None):
+        # Un staff peut toujours modifier sa propre fiche (hors droits d'accès).
+        if self._is_protected_from(request, obj) and obj.pk != request.user.pk:
+            return False
+        return super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if self._is_protected_from(request, obj):
+            return False
+        return super().has_delete_permission(request, obj)
+
     @display(
         description="Candidature coursier",
         ordering="courier_application_status",
@@ -115,19 +144,31 @@ class CustomUserAdmin(UserAdmin, SentaaModelAdmin):
     ordering = ("-date_joined",)
     actions = ["approve_courier_applications", "reject_courier_applications"]
 
-    @admin.action(description="Approuver comme coursier (is_courier=True)")
+    # `update()` contourne les droits par objet : ils sont réappliqués ici.
+    @staticmethod
+    def _editable_accounts(request, queryset):
+        if request.user.is_superuser:
+            return queryset
+        return queryset.exclude(Q(is_staff=True) | Q(is_superuser=True))
+
+    @admin.action(
+        description="Approuver comme coursier (is_courier=True)",
+        permissions=["change"],
+    )
     def approve_courier_applications(self, request, queryset):
-        updated = queryset.update(
+        updated = self._editable_accounts(request, queryset).update(
             is_courier=True, courier_application_status="approved"
         )
         self.message_user(
             request, f"{updated} utilisateur(s) approuvé(s) comme coursier."
         )
 
-    @admin.action(description="Refuser la candidature coursier")
+    @admin.action(description="Refuser la candidature coursier", permissions=["change"])
     def reject_courier_applications(self, request, queryset):
-        updated = queryset.exclude(is_courier=True).update(
-            courier_application_status="rejected"
+        updated = (
+            self._editable_accounts(request, queryset)
+            .exclude(is_courier=True)
+            .update(courier_application_status="rejected")
         )
         self.message_user(request, f"{updated} candidature(s) refusée(s).")
 

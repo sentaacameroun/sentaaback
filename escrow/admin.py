@@ -2,6 +2,7 @@ from django.contrib import admin
 from unfold.decorators import display
 
 from back_sentaa.dashboard import format_money
+from common.admin import SaveChangedFieldsOnlyMixin
 from common.admin import SentaaModelAdmin
 from common.admin import short_ref
 
@@ -22,14 +23,16 @@ class OrderAdmin(SentaaModelAdmin):
     list_filter = ("status", "created_at")
     search_fields = ("buyer__phone_number", "listing__title")
 
-    readonly_fields = (
-        "item_price",
-        "service_fee",
-        "total_amount",
-        "buyer",
-        "listing",
-        "created_at",
-    )
+    # Consultation seule. Une commande est créée par l'API (montants calculés côté serveur),
+    # change d'état via `OrderLifecycleService` et ne se supprime jamais.
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
     @display(description="Référence")
     def reference(self, obj):
@@ -58,7 +61,7 @@ class OrderAdmin(SentaaModelAdmin):
 
 
 @admin.register(PaymentTransaction)
-class PaymentTransactionAdmin(SentaaModelAdmin):
+class PaymentTransactionAdmin(SaveChangedFieldsOnlyMixin, SentaaModelAdmin):
     list_display = (
         "order_ref",
         "amount_display",
@@ -74,19 +77,25 @@ class PaymentTransactionAdmin(SentaaModelAdmin):
     # transactions NotchPay des transactions KPay, utile lors d'un changement de
     # PAYMENT_PROVIDER.
     list_filter = ("transaction_type", "status", "provider", "channel")
-    readonly_fields = (
-        "order",
-        "amount",
-        "transaction_type",
-        "provider",
-        "channel",
-        "phone_number",
-        "status",
-        "is_success",
-        "external_ref",
-        "raw_response",
-        "created_at",
-    )
+    # Journal financier : ni création ni suppression. Seule intervention manuelle permise,
+    # remettre à zéro le compteur pour relancer la réconciliation d'une ligne `pending` ayant
+    # une référence fournisseur. Sans effet sur les lignes `failed`, dont la relance est
+    # bornée par leur nombre (escrow/tasks.py::_reinitiate_failed).
+    editable_fields = ("reconciliation_attempts",)
+
+    def get_readonly_fields(self, request, obj=None):
+        # Liste blanche : tout nouveau champ du modèle est en lecture seule par défaut.
+        return [
+            field.name
+            for field in self.model._meta.fields
+            if not field.primary_key and field.name not in self.editable_fields
+        ]
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
     @display(description="Commande", ordering="order")
     def order_ref(self, obj):

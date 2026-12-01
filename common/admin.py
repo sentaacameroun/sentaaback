@@ -33,6 +33,25 @@ class SentaaModelAdmin(ModelAdmin):
     list_filter_sheet = True
 
 
+class SaveChangedFieldsOnlyMixin:
+    """N'écrit que les champs modifiés dans le formulaire.
+
+    Un `save()` complet réécrirait aussi les champs en lecture seule avec la valeur lue au
+    début de la requête, annulant un changement de statut survenu entre-temps (coursier,
+    webhook, réconciliation).
+    """
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            return super().save_model(request, obj, form, change)
+        fields = list(form.changed_data)
+        if fields:
+            fields += [
+                f.name for f in obj._meta.fields if getattr(f, "auto_now", False)
+            ]
+        obj.save(update_fields=fields)
+
+
 def short_ref(pk):
     """Référence courte et lisible pour les objets identifiés par UUID."""
     return f"#{str(pk)[:8].upper()}"

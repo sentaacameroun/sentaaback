@@ -7,11 +7,13 @@ from unittest.mock import Mock
 from unittest.mock import patch
 
 from django.conf import settings
+from django.contrib import admin
 from django.db import IntegrityError
 from django.db import transaction
 from django.db.models.deletion import ProtectedError
 from django.test import override_settings
 from django.test import TestCase
+from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APIClient
 from rest_framework.test import APITestCase
@@ -2396,3 +2398,126 @@ class PaymentReconciliationMultiProviderTests(APITestCase):
 
         self.assertEqual(resolved, 1)
         mock_kpay_verify.assert_called_once_with("legacy-ref")
+
+
+class EscrowAdminIntegrityTests(TestCase):
+    """L'admin ne peut ni supprimer le journal financier ni contourner le cycle de vie."""
+
+    def setUp(self):
+        self.admin = User.objects.create_superuser(
+            "+237699000001", "motdepasse-solide-1", first_name="A", last_name="Root"
+        )
+        self.client.force_login(self.admin)
+        category = Category.objects.create(name="Cat", slug="cat")
+        listing = Listing.objects.create(
+            seller=self.admin,
+            category=category,
+            title="Annonce",
+            description="d",
+            price=Decimal("1000"),
+        )
+        # Commande SANS transaction : `PROTECT` seul ne la protège pas.
+        self.order = Order.objects.create(
+            buyer=self.admin,
+            listing=listing,
+            item_price=Decimal("1000"),
+            service_fee=Decimal("50"),
+            total_amount=Decimal("1050"),
+            status="delivered",
+        )
+        other_order = Order.objects.create(
+            buyer=self.admin,
+            listing=listing,
+            item_price=Decimal("1000"),
+            service_fee=Decimal("50"),
+            total_amount=Decimal("1050"),
+            status="completed",
+        )
+        self.txn = PaymentTransaction.objects.create(
+            order=other_order,
+            transaction_type="withdraw",
+            amount=Decimal("950"),
+            channel="mtn",
+            idempotency_key=f"release:{other_order.id}",
+            reconciliation_attempts=5,
+        )
+
+    def test_orders_and_transactions_cannot_be_deleted(self):
+        for obj, name in ((self.order, "order"), (self.txn, "paymenttransaction")):
+            with self.subTest(model=name):
+                url = reverse(f"admin:escrow_{name}_delete", args=[obj.pk])
+                self.assertEqual(
+                    self.client.post(url, {"post": "yes"}).status_code, 403
+                )
+
+                # Même résultat avec l'action groupée « supprimer la sélection ».
+                self.client.post(
+                    reverse(f"admin:escrow_{name}_changelist"),
+                    {
+                        "action": "delete_selected",
+                        "_selected_action": [str(obj.pk)],
+                        "index": "0",
+                        "post": "yes",
+                    },
+                )
+                self.assertTrue(type(obj).objects.filter(pk=obj.pk).exists())
+
+    def test_order_cannot_be_modified_or_created_by_hand(self):
+        url = reverse("admin:escrow_order_change", args=[self.order.pk])
+        self.assertEqual(self.client.get(url).status_code, 200)
+
+        response = self.client.post(
+            url, {"status": "completed", "shipping_fee": "9999"}
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.status, "delivered")
+        self.assertNotEqual(self.order.shipping_fee, Decimal("9999"))
+        self.assertEqual(
+            self.client.get(reverse("admin:escrow_order_add")).status_code, 403
+        )
+
+    def test_only_the_reconciliation_counter_is_editable_on_a_transaction(self):
+        key = self.txn.idempotency_key
+
+        response = self.client.post(
+            reverse("admin:escrow_paymenttransaction_change", args=[self.txn.pk]),
+            {
+                "idempotency_key": "",
+                "provider_reference": "falsifiee",
+                "amount": "1",
+                "status": "successful",
+                "reconciliation_attempts": "0",
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.txn.refresh_from_db()
+        self.assertEqual(self.txn.idempotency_key, key)
+        self.assertEqual(self.txn.provider_reference, "")
+        self.assertEqual(self.txn.amount, Decimal("950"))
+        self.assertEqual(self.txn.status, "pending")
+        # Intervention manuelle légitime : relancer la réconciliation.
+        self.assertEqual(self.txn.reconciliation_attempts, 0)
+        self.assertEqual(
+            self.client.get(reverse("admin:escrow_paymenttransaction_add")).status_code,
+            403,
+        )
+
+    def test_saving_does_not_overwrite_a_concurrent_provider_result(self):
+        stale = PaymentTransaction.objects.get(pk=self.txn.pk)
+        # La réconciliation aboutit pendant que l'admin remet le compteur à zéro.
+        PaymentTransaction.objects.filter(pk=stale.pk).update(
+            status="successful", is_success=True
+        )
+        stale.reconciliation_attempts = 0
+
+        admin.site._registry[PaymentTransaction].save_model(
+            None, stale, Mock(changed_data=["reconciliation_attempts"]), change=True
+        )
+
+        self.txn.refresh_from_db()
+        self.assertEqual(self.txn.status, "successful")
+        self.assertTrue(self.txn.is_success)
+        self.assertEqual(self.txn.reconciliation_attempts, 0)

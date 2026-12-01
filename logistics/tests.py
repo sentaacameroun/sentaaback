@@ -1,12 +1,16 @@
 from decimal import Decimal
+from unittest.mock import Mock
 from unittest.mock import patch
 
 from channels.db import database_sync_to_async
 from channels.routing import URLRouter
 from channels.testing import WebsocketCommunicator
+from django.contrib import admin
 from django.test import override_settings
+from django.test import TestCase
 from django.test import TransactionTestCase
 from django.urls import re_path
+from django.urls import reverse
 from rest_framework.test import APIClient
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -474,3 +478,85 @@ class CourierDispatchTests(TransactionTestCase):
         )
         connected, _ = await comm.connect()
         self.assertFalse(connected)
+
+
+class DeliveryAdminIntegrityTests(TestCase):
+    """L'admin ne peut pas réécrire l'état d'une livraison (qui pilote des paiements)."""
+
+    def setUp(self):
+        self.admin = User.objects.create_superuser(
+            "+237699100001", "motdepasse-solide-1", first_name="A", last_name="Root"
+        )
+        self.courier = User.objects.create_user(
+            "+237699100002", first_name="C", last_name="One", is_courier=True
+        )
+        self.other_courier = User.objects.create_user(
+            "+237699100003", first_name="C", last_name="Two", is_courier=True
+        )
+        self.client.force_login(self.admin)
+        category = Category.objects.create(name="Cat", slug="cat")
+        listing = Listing.objects.create(
+            seller=self.admin,
+            category=category,
+            title="Annonce",
+            description="d",
+            price=Decimal("1000"),
+        )
+        order = Order.objects.create(
+            buyer=self.admin,
+            listing=listing,
+            item_price=Decimal("1000"),
+            service_fee=Decimal("50"),
+            total_amount=Decimal("1050"),
+            status="shipped",
+        )
+        self.delivery = Delivery.objects.create(
+            order=order, courier=self.courier, status="in_transit"
+        )
+
+    def test_status_courier_and_code_are_read_only(self):
+        code = self.delivery.confirmation_code
+
+        response = self.client.post(
+            reverse("admin:logistics_delivery_change", args=[self.delivery.pk]),
+            {
+                "order": str(self.delivery.order_id),
+                "courier": str(self.other_courier.pk),
+                "status": "delivered",
+                "tracking_number": self.delivery.tracking_number,
+                "confirmation_code": "999999" if code != "999999" else "111111",
+                "confirmation_attempts": "0",
+                "notes": "Client absent le matin",
+            },
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.status, "in_transit")
+        self.assertEqual(self.delivery.courier, self.courier)
+        self.assertEqual(self.delivery.confirmation_code, code)
+        # Les informations sans effet sur l'argent restent modifiables.
+        self.assertEqual(self.delivery.notes, "Client absent le matin")
+
+    def test_delivery_cannot_be_deleted_or_created_by_hand(self):
+        # Supprimer puis recréer une livraison changerait la clé d'idempotence du coursier.
+        url = reverse("admin:logistics_delivery_delete", args=[self.delivery.pk])
+        self.assertEqual(self.client.post(url, {"post": "yes"}).status_code, 403)
+        self.assertTrue(Delivery.objects.filter(pk=self.delivery.pk).exists())
+        self.assertEqual(
+            self.client.get(reverse("admin:logistics_delivery_add")).status_code, 403
+        )
+
+    def test_saving_does_not_overwrite_a_concurrent_status_change(self):
+        stale = Delivery.objects.get(pk=self.delivery.pk)
+        # Le coursier confirme la livraison pendant que l'admin enregistre une note.
+        Delivery.objects.filter(pk=stale.pk).update(status="delivered")
+        stale.notes = "Note"
+
+        admin.site._registry[Delivery].save_model(
+            None, stale, Mock(changed_data=["notes"]), change=True
+        )
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.status, "delivered")
+        self.assertEqual(self.delivery.notes, "Note")

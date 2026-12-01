@@ -446,15 +446,40 @@ Ajouté ensuite : mode sombre (Clair / Sombre / Système), listes en Tableau, Co
 Cartes ou Grille (`static/js/sentaa_views.js`). Les surcharges de `templates/unfold/` et les
 accroches du script sont à revérifier à chaque montée de version d'Unfold.
 
-Constats faits pendant la refonte, **antérieurs à celle-ci et non corrigés** (hors scope) :
-- [ ] **Règle #5 non respectée dans l'admin** : `OrderAdmin` et `PaymentTransactionAdmin`
-      autorisent la suppression (`PROTECT` ne bloque que les commandes ayant des
-      transactions ; une transaction elle-même reste supprimable).
-- [ ] **Règle #3 contournable** : `Order.status` (et `Delivery.status`) est modifiable à la
-      main dans l'admin, sans passer par `OrderLifecycleService`.
-- [ ] **Élévation de privilèges** : un compte staff ayant `change_user` peut s'attribuer
-      `is_superuser`. Les groupes/permissions ne sont par ailleurs pas modifiables depuis
-      la fiche utilisateur.
+Constats faits pendant la refonte (antérieurs à celle-ci) :
+- [x] **Règle #5** : plus de suppression ni de création de commandes, transactions et
+      livraisons depuis l'admin.
+- [x] **Règle #3** : commandes en consultation seule ; statut, coursier et code de livraison
+      en lecture seule ; un enregistrement n'écrit que les champs modifiés.
+- [x] **Élévation de privilèges** : droits d'accès et comptes staff réservés au
+      superutilisateur ; actions coursier soumises à `change_user`.
+- Revue `escrow-reviewer` de ces correctifs : les constats ci-dessous restent ouverts.
+
+### Ouvert — CRITIQUE, à traiter avant la production
+- [ ] **Détournement du reversement par l'API** : `listing` n'est pas en lecture seule dans
+      `OrderSerializer` et `OrderViewSet` accepte l'update (sans permission objet : acheteur
+      et vendeur). Un `PATCH {"listing": ...}` change le bénéficiaire du reversement.
+
+### Ouvert — décision à prendre
+- [ ] Plus aucun moyen applicatif de passer une commande en `disputed` / `refunded` (seul
+      l'admin le permettait) : voir « Questions ouvertes » #4.
+- [ ] Reversements `failed` ayant atteint la borne : aucune action « relancer » (seul le
+      shell). Un transfert marqué `failed` par le fournisseur n'est jamais relancé.
+
+### Ouvert — durcissement
+- [ ] `Listing.seller` modifiable dans l'admin, et téléphone / mot de passe d'un membre
+      modifiables avec `change_user` : les deux changent la destination d'un reversement.
+- [ ] `auth.change_group` permet de s'accorder des permissions ; la fiche d'un jeton affiche
+      le refresh token en clair. Réserver Groupes et Jetons au superutilisateur.
+- [ ] Un staff avec `change_user` peut encore cocher `is_courier` sur sa propre fiche
+      (faible : ce droit permet déjà d'approuver des coursiers).
+- [ ] Supprimer un compte coursier met `Delivery.courier` à NULL, même en cours de livraison.
+- [ ] API `assign` sans garde de statut et `update-status` écrivant `Order.status` sans
+      verrou : une commande terminée peut revenir en arrière.
+- [ ] `release_escrow_funds` vérifie puis appelle le fournisseur : deux relances
+      concurrentes peuvent déclencher deux appels (une seule ligne enregistrée).
+
+### Ouvert — technique
 - [ ] Django 5.0 n'est plus maintenu. Passer à 5.2 LTS permettrait de supprimer le correctif
       `_flatten_context` (`common/admin.py`) et de suivre les versions récentes d'Unfold.
 - [ ] Libellés en anglais dans l'admin : champs de modèles sans `verbose_name` (migrations
