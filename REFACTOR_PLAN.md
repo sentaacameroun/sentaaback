@@ -484,3 +484,21 @@ Constats faits pendant la refonte (antérieurs à celle-ci) :
       `_flatten_context` (`common/admin.py`) et de suivre les versions récentes d'Unfold.
 - [ ] Libellés en anglais dans l'admin : champs de modèles sans `verbose_name` (migrations
       nécessaires) et quelques textes d'Unfold, livré sans traduction.
+
+## Revue backend de décembre 2026 — specs à planifier
+Revue complète en lecture seule de `dev` (`6006eee`) : 85 remarques (`R-01` à `R-85`), dont
+15 P0, consignées dans `docs/REVUE_BACKEND_2026-12.md` et traitées par 9 specs dans
+`docs/specs/` (index et ordre d'exécution : `docs/specs/README.md`). Les points ouverts
+ci-dessus y sont tous repris (statut « suivi »). Chaque spec liste ses décisions à trancher :
+un agent ne doit pas commencer une spec dont les décisions bloquantes ne sont pas consignées
+ici.
+
+- [ ] SPEC-01 — Cycle de vie de la commande et sorties d'escrow (P0, décisions produit requises)
+- [ ] SPEC-02 — Reversements fiables (P0)
+- [ ] SPEC-03 — Encaissement et webhooks (P0)
+- [ ] SPEC-04 — Intégrité et autorisations (P0 lot 1 : retrait de l'update sur `Order`)
+- [ ] SPEC-05 — Authentification et compte (P1)
+- [ ] SPEC-06 — Données personnelles et conformité (P0 lot 1 : CV publics)
+- [ ] SPEC-07 — Ledger et économie (P1)
+- [ ] SPEC-08 — Exploitation et plateforme (P0 lot 1 : sauvegardes, Sentry)
+- [ ] SPEC-09 — Performance, produit, qualité (P1/P2)
