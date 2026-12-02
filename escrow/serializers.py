@@ -17,6 +17,12 @@ SHIPPING_FEE_PER_KM = Decimal("100")
 
 
 class OrderSerializer(serializers.ModelSerializer):
+    """
+    Lecture seule. Une commande n'est jamais modifiée via l'API générique (SPEC-04, R-03) :
+    `listing` détermine le bénéficiaire du reversement, et toute évolution passe par une
+    action dédiée et `OrderLifecycleService`. La création utilise `OrderCreateSerializer`.
+    """
+
     listing_title = serializers.ReadOnlyField(source="listing.title")
     listing_image = serializers.SerializerMethodField()
     seller = serializers.ReadOnlyField(source="listing.seller_id")
@@ -25,17 +31,7 @@ class OrderSerializer(serializers.ModelSerializer):
     class Meta:
         model = Order
         fields = "__all__"
-        read_only_fields = [
-            "buyer",
-            "status",
-            "item_price",
-            "service_fee",
-            "shipping_fee",
-            "total_amount",
-            "paid_at",
-            "payout_at",
-            "offer",
-        ]
+        read_only_fields = [field.name for field in Order._meta.concrete_fields]
 
     def get_listing_image(self, obj):
         image = (
@@ -48,8 +44,31 @@ class OrderSerializer(serializers.ModelSerializer):
         url = image.image.url
         return request.build_absolute_uri(url) if request else url
 
+
+class OrderCreateSerializer(serializers.ModelSerializer):
+    """
+    Création d'une commande par l'acheteur. Seuls l'annonce et le point de livraison sont
+    lus depuis l'entrée ; ils ne sont plus modifiables ensuite (SPEC-04, décision 1 :
+    changer de destination = annuler et recréer). Tous les montants, l'acheteur, le statut
+    et l'offre sont fixés côté serveur. La réponse reprend la forme de `OrderSerializer`.
+    """
+
+    class Meta:
+        model = Order
+        fields = [
+            "listing",
+            "destination_latitude",
+            "destination_longitude",
+            "destination_label",
+        ]
+
+    def to_representation(self, instance):
+        return OrderSerializer(instance, context=self.context).data
+
     def validate(self, data):
-        listing = data["listing"]
+        listing = data.get("listing")
+        if listing is None:
+            raise serializers.ValidationError({"listing": "Ce champ est obligatoire."})
         if listing.seller == self.context["request"].user:
             raise serializers.ValidationError(
                 "Vous ne pouvez pas acheter votre propre article."
@@ -87,8 +106,8 @@ class OrderSerializer(serializers.ModelSerializer):
         price = accepted_offer.proposed_price if accepted_offer else listing.price
 
         service_fee = price * Decimal("0.03")
-        # `shipping_fee` est read_only : recalculé côté serveur, jamais lu depuis
-        # l'entrée client (voir read_only_fields).
+        # `shipping_fee` n'est pas un champ d'entrée : recalculé côté serveur, jamais lu
+        # depuis l'entrée client (voir `Meta.fields`).
         shipping_fee = self._compute_shipping_fee(listing, validated_data)
         total = price + service_fee + shipping_fee
 

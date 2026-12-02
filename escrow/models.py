@@ -34,7 +34,7 @@ class Order(models.Model):
     )
     # Traçabilité : si la commande vient d'une négociation acceptée (marketplace.Offer),
     # item_price est calculé sur offer.proposed_price plutôt que listing.price (voir
-    # OrderSerializer.create ci-dessous).
+    # OrderCreateSerializer.create, escrow/serializers.py).
     offer = models.ForeignKey(
         "marketplace.Offer",
         on_delete=models.SET_NULL,

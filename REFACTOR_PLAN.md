@@ -484,3 +484,41 @@ Constats faits pendant la refonte (antérieurs à celle-ci) :
       `_flatten_context` (`common/admin.py`) et de suivre les versions récentes d'Unfold.
 - [ ] Libellés en anglais dans l'admin : champs de modèles sans `verbose_name` (migrations
       nécessaires) et quelques textes d'Unfold, livré sans traduction.
+
+## Revue backend de décembre 2026 — specs à planifier
+Revue complète en lecture seule de `dev` (`6006eee`) : 85 remarques (`R-01` à `R-85`), dont
+15 P0, consignées dans `docs/REVUE_BACKEND_2026-12.md` et traitées par 9 specs dans
+`docs/specs/` (index et ordre d'exécution : `docs/specs/README.md`). Les points ouverts
+ci-dessus y sont tous repris (statut « suivi »). Chaque spec liste ses décisions à trancher :
+un agent ne doit pas commencer une spec dont les décisions bloquantes ne sont pas consignées
+ici.
+
+- [ ] SPEC-01 — Cycle de vie de la commande et sorties d'escrow (P0, décisions produit requises)
+- [ ] SPEC-02 — Reversements fiables (P0)
+- [ ] SPEC-03 — Encaissement et webhooks (P0)
+- [ ] SPEC-04 — Intégrité et autorisations (P0 lot 1 : retrait de l'update sur `Order`)
+  - Décision 1 (destination de livraison, R-05) : **jamais modifiable après création** —
+    annuler et recréer la commande (recommandation par défaut de la spec, retenue faute
+    d'arbitrage contraire). Pas d'action `update_destination`.
+  - Décisions 2, 3, 4 (lot 2) : à trancher.
+  - [x] Lot 1 — R-03, R-04, R-05 (branche `fix/spec-04-lot1-order-update`) :
+    `UpdateModelMixin` retiré de `OrderViewSet` (`PATCH`/`PUT` ⇒ 405) ; `OrderSerializer`
+    entièrement en lecture seule ; création via `OrderCreateSerializer` (entrée limitée à
+    `listing` et `destination_*`, montants calculés côté serveur, `validate` sans
+    `KeyError` ; ferme aussi l'écriture de `payment_reminder_sent_at` /
+    `reception_reminder_sent_at` au POST). Réponse du POST et schéma OpenAPI inchangés
+    (`extend_schema`, réponse 201 = `Order`). 9 tests dans `escrow/tests.py` (6 échouaient
+    avant correctif). `pytest` : 248 passed. Revu par `escrow-reviewer` : approuvé.
+    À vérifier avant le merge : aucun écran Flutter n'appelle `PATCH`/`PUT
+    /api/orders/{id}/` (la copie locale de l'app n'en contient pas, mais elle ne
+    référence pas du tout `/orders/`).
+  - Hors scope, relevé pendant la revue du lot 1 (absent de la revue de décembre) :
+    `destination_latitude`/`destination_longitude` ne sont pas bornées (-90/90,
+    -180/180) à la création de commande (`escrow/serializers.py`). À rattacher à SPEC-01
+    ou au lot 2.
+  - [ ] Lot 2 — jobs, chat, marketplace, admin, garde-fou transverse.
+- [ ] SPEC-05 — Authentification et compte (P1)
+- [ ] SPEC-06 — Données personnelles et conformité (P0 lot 1 : CV publics)
+- [ ] SPEC-07 — Ledger et économie (P1)
+- [ ] SPEC-08 — Exploitation et plateforme (P0 lot 1 : sauvegardes, Sentry)
+- [ ] SPEC-09 — Performance, produit, qualité (P1/P2)

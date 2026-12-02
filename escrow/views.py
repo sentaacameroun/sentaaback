@@ -9,6 +9,7 @@ from django.db import IntegrityError
 from django.db import models
 from django.db import transaction
 from django.utils import timezone
+from drf_spectacular.utils import extend_schema
 from rest_framework import mixins
 from rest_framework import viewsets
 from rest_framework.decorators import action
@@ -19,6 +20,7 @@ from rest_framework.views import APIView
 from escrow.models import Order
 from escrow.models import PaymentTransaction
 from escrow.serializers import InitiatePaymentSerializer
+from escrow.serializers import OrderCreateSerializer
 from escrow.serializers import OrderSerializer
 from escrow.services.collect import apply_verified_collect_result
 from escrow.services.order_lifecycle import OrderLifecycleError
@@ -130,12 +132,25 @@ def _resolve_stale_pending(pending):
 class OrderViewSet(
     mixins.CreateModelMixin,
     mixins.RetrieveModelMixin,
-    mixins.UpdateModelMixin,
     mixins.ListModelMixin,
     viewsets.GenericViewSet,
 ):
+    # Ni update ni destroy (SPEC-04, R-03 ; règle #5) : `listing` détermine le
+    # bénéficiaire du reversement. Toute évolution d'une commande passe par une action
+    # dédiée ci-dessous et par `OrderLifecycleService`.
     queryset = Order.objects.all()
     serializer_class = OrderSerializer
+
+    def get_serializer_class(self):
+        if self.action == "create":
+            return OrderCreateSerializer
+        return OrderSerializer
+
+    # Entrée réduite (`OrderCreateSerializer`), mais réponse complète : à refléter dans le
+    # schéma OpenAPI, sinon un client généré ne verrait que les 4 champs d'entrée.
+    @extend_schema(request=OrderCreateSerializer, responses={201: OrderSerializer})
+    def create(self, request, *args, **kwargs):
+        return super().create(request, *args, **kwargs)
 
     def get_queryset(self):
         user = self.request.user
