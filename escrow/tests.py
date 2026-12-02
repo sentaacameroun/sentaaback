@@ -20,6 +20,7 @@ from rest_framework.test import APITestCase
 
 from .models import Order
 from .models import PaymentTransaction
+from .serializers import OrderSerializer
 from .serializers import SHIPPING_BASE_FEE
 from .serializers import SHIPPING_FEE_PER_KM
 from .services.delivery_hooks import on_order_paid
@@ -124,6 +125,146 @@ class EscrowTests(APITestCase):
             order.total_amount,
             order.item_price + order.service_fee + order.shipping_fee,
         )
+
+    def test_buyer_cannot_redirect_payout_by_patching_listing(self):
+        # Régression R-03 (SPEC-04 lot 1) : `OrderViewSet` exposait l'update et `listing`
+        # était modifiable. Un acheteur pouvait `PATCH {"listing": <annonce de son second
+        # compte>}` sur une commande `paid_escrow` ⇒ 200, et le reversement partait vers
+        # ce second compte. L'update est retiré : 405, bénéficiaire inchangé.
+        accomplice = User.objects.create_user(
+            phone_number="+237633000000", first_name="Complice", last_name="Test"
+        )
+        other_listing = Listing.objects.create(
+            seller=accomplice,
+            title="Autre",
+            description="desc",
+            price=1,
+            category=self.cat,
+        )
+        order = self._create_order(status="paid_escrow")
+
+        for method in (self.client.patch, self.client.put):
+            response = method(
+                f"/api/orders/{order.id}/",
+                {"listing": other_listing.id},
+                format="json",
+            )
+            self.assertEqual(response.status_code, 405)
+
+        order.refresh_from_db()
+        self.assertEqual(order.listing_id, self.listing.id)
+        self.assertEqual(order.listing.seller_id, self.seller.id)
+
+    def test_seller_cannot_update_order(self):
+        order = self._create_order(status="paid_escrow")
+        seller_client = APIClient()
+        seller_client.force_authenticate(user=self.seller)
+        response = seller_client.patch(
+            f"/api/orders/{order.id}/", {"status": "completed"}, format="json"
+        )
+        self.assertEqual(response.status_code, 405)
+        order.refresh_from_db()
+        self.assertEqual(order.status, "paid_escrow")
+
+    def test_partial_update_without_listing_is_not_a_server_error(self):
+        # Régression R-04 : `validate` lisait `data["listing"]` ⇒ tout `PATCH` partiel sans
+        # `listing` levait `KeyError` ⇒ 500. La cause réelle était l'update exposé : ce test
+        # vérifie donc la 405, la robustesse de `validate` à la création est couverte par
+        # `test_create_without_listing_returns_400`.
+        order = self._create_order()
+        response = self.client.patch(
+            f"/api/orders/{order.id}/", {"destination_label": "X"}, format="json"
+        )
+        self.assertEqual(response.status_code, 405)
+
+    def test_destination_cannot_change_after_creation(self):
+        # Régression R-05 (décision 1 de SPEC-04 : destination jamais modifiable après
+        # création — annuler et recréer) : la destination GPS était modifiable après
+        # paiement sans recalcul de `shipping_fee`.
+        order = self._create_order(
+            status="paid_escrow",
+            destination_latitude=Decimal("4.050000"),
+            destination_longitude=Decimal("9.700000"),
+            destination_label="Akwa",
+            shipping_fee=Decimal("500.00"),
+        )
+        response = self.client.patch(
+            f"/api/orders/{order.id}/",
+            {
+                "destination_latitude": "3.866700",
+                "destination_longitude": "11.516700",
+                "destination_label": "Yaoundé",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 405)
+        order.refresh_from_db()
+        self.assertEqual(order.destination_latitude, Decimal("4.050000"))
+        self.assertEqual(order.destination_longitude, Decimal("9.700000"))
+        self.assertEqual(order.destination_label, "Akwa")
+        self.assertEqual(order.shipping_fee, Decimal("500.00"))
+
+    def test_read_serializer_exposes_no_writable_field(self):
+        # Le serializer de lecture ne doit plus jamais pouvoir écrire une commande : toute
+        # évolution passe par une action dédiée et `OrderLifecycleService`.
+        writable = [
+            name
+            for name, field in OrderSerializer().fields.items()
+            if not field.read_only
+        ]
+        self.assertEqual(writable, [])
+
+    def test_create_ignores_server_controlled_fields(self):
+        intruder = User.objects.create_user(
+            phone_number="+237644000000", first_name="Tiers", last_name="Test"
+        )
+        response = self.client.post(
+            "/api/orders/",
+            {
+                "listing": self.listing.id,
+                "destination_label": "Bonapriso",
+                "buyer": intruder.id,
+                "status": "completed",
+                "item_price": "1.00",
+                "total_amount": "1.00",
+                "payment_reminder_sent_at": "2026-01-01T00:00:00Z",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201)
+        order = Order.objects.get(id=response.data["id"])
+        self.assertEqual(order.buyer_id, self.buyer.id)
+        self.assertEqual(order.status, "pending")
+        self.assertEqual(order.item_price, Decimal("1000.00"))
+        self.assertIsNone(order.payment_reminder_sent_at)
+        self.assertEqual(order.destination_label, "Bonapriso")
+        # La réponse de création garde la forme de lecture (champs dérivés inclus).
+        self.assertEqual(response.data["listing_title"], self.listing.title)
+        self.assertEqual(response.data["seller"], self.seller.id)
+        self.assertEqual(response.data["total_amount"], "1530.00")
+
+    def test_buyer_cannot_order_own_listing(self):
+        seller_client = APIClient()
+        seller_client.force_authenticate(user=self.seller)
+        response = seller_client.post(
+            "/api/orders/", {"listing": self.listing.id}, format="json"
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Order.objects.filter(listing=self.listing).exists())
+
+    def test_cannot_order_inactive_listing(self):
+        self.listing.status = "sold"
+        self.listing.save(update_fields=["status"])
+        response = self.client.post(
+            "/api/orders/", {"listing": self.listing.id}, format="json"
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(Order.objects.filter(listing=self.listing).exists())
+
+    def test_create_without_listing_returns_400(self):
+        response = self.client.post("/api/orders/", {}, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("listing", response.data)
 
     def test_delete_verb_is_not_allowed_on_orders(self):
         # Régression : `OrderViewSet` était un `ModelViewSet` et exposait DELETE, ce qui
