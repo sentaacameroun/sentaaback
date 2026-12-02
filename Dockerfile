@@ -30,5 +30,7 @@ CMD gunicorn back_sentaa.asgi:application \
     --max-requests 1000 --max-requests-jitter 100 \
     --timeout 60
 
-HEALTHCHECK --interval=3600s --timeout=5s --start-period=30s --retries=5 \
-    CMD curl -f http://localhost:8000/api/categories/ || exit 1
+# Sonde de vie (base + Redis, voir back_sentaa/health.py). Les services Celery la
+# remplacent ou la désactivent dans les fichiers compose.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD curl -fsS -o /dev/null http://localhost:8000/healthz/live || exit 1

@@ -145,8 +145,18 @@ CELERY_TIMEZONE = "UTC"
 # notifiés (nuisance, pas une perte de données).
 CELERY_TASK_ACKS_LATE = True
 CELERY_TASK_REJECT_ON_WORKER_LOST = True
+# Modules de tâches hors des apps Django (autodiscover ne les trouve pas).
+CELERY_IMPORTS = ("back_sentaa.health",)
 
 CELERY_BEAT_SCHEDULE = {
+    # Battement lu par /healthz (back_sentaa/health.py) : s'il vieillit, beat ou les workers
+    # sont arrêtés. `expires` évite qu'une file de battements en retard ne s'exécute d'un
+    # coup au redémarrage du worker et ne masque la durée réelle de la panne.
+    "celery-heartbeat": {
+        "task": "back_sentaa.health.celery_heartbeat",
+        "schedule": 60.0,
+        "options": {"expires": 55},
+    },
     "check-pending-escrow-payments": {
         "task": "notifications.tasks.check_pending_escrow_payments",
         "schedule": crontab(minute=0),  # toutes les heures
@@ -204,6 +214,11 @@ COLLECT_RECONCILIATION_MINUTES = int(os.getenv("COLLECT_RECONCILIATION_MINUTES",
 COLLECT_RECONCILIATION_MAX_ATTEMPTS = int(
     os.getenv("COLLECT_RECONCILIATION_MAX_ATTEMPTS", "5")
 )
+
+# /healthz (back_sentaa/health.py) : âge maximal du battement Celery avant de déclarer la
+# panne. Avec une sonde externe toutes les 3 min, un worker arrêté est signalé en moins de
+# 10 min.
+HEALTHZ_CELERY_MAX_AGE_SECONDS = int(os.getenv("HEALTHZ_CELERY_MAX_AGE_SECONDS", "300"))
 
 AUTH_USER_MODEL = "users.User"
 # Destination après connexion à l'admin : le formulaire django-unfold ne transmet pas
@@ -398,6 +413,9 @@ if not DEBUG:
     )  # 30 jours
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = True
+    # Le healthcheck Docker interroge les sondes en HTTP sur localhost : sans cette exemption,
+    # il recevrait une redirection 301 vers HTTPS, que curl considère comme un succès.
+    SECURE_REDIRECT_EXEMPT = [r"^healthz(/live)?$"]
 
 # Fournisseur Mobile Money actif (architecture multi-provider, voir
 # escrow/services/providers/) : "kpay" (intégrateur principal) ou "notchpay" (fournisseur
@@ -482,3 +500,16 @@ LOGGING = {
     },
     "root": {"handlers": ["console"], "level": os.getenv("DJANGO_LOG_LEVEL", "INFO")},
 }
+
+# Sentry (SPEC-08, R-78) : actif seulement si SENTRY_DSN est défini. Voir
+# back_sentaa/observability.py (aucune donnée personnelle envoyée, numéros masqués).
+SENTRY_DSN = os.getenv("SENTRY_DSN", "")
+if SENTRY_DSN:
+    from back_sentaa.observability import init_sentry
+
+    init_sentry(
+        dsn=SENTRY_DSN,
+        environment=os.getenv("SENTRY_ENVIRONMENT", "production"),
+        release=os.getenv("SENTRY_RELEASE", ""),
+        traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0")),
+    )

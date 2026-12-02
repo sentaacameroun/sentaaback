@@ -521,4 +521,41 @@ ici.
 - [ ] SPEC-06 — Données personnelles et conformité (P0 lot 1 : CV publics)
 - [ ] SPEC-07 — Ledger et économie (P1)
 - [ ] SPEC-08 — Exploitation et plateforme (P0 lot 1 : sauvegardes, Sentry)
+  - Décisions tranchées par le développeur (2026-12-02), pour le lot 1 :
+    - Décision 1 (cible des sauvegardes) : **Cloudflare R2** (offre gratuite de 10 Go, sans
+      frais de sortie), chiffrement côté client. Tout fournisseur compatible S3 reste
+      utilisable en changeant les variables `BACKUP_S3_*`.
+    - Décision 2 (RPO/RTO) : **RPO 24 h** (MVP) avec un `pg_dump` quotidien ; fréquence et
+      rétention configurables par variables d'environnement. **RTO 1 h**.
+    - Décision 5 (monitoring) : **Sentry SaaS** (erreurs Django et Celery) + **Better Stack**
+      (uptime sur `/healthz`, heartbeat des sauvegardes), alertes **par email**, pas d'appel
+      téléphonique.
+    - Décisions 3 et 4 (base managée, VPS de staging séparé) : à trancher pour le lot 2.
+  - [ ] Lot 1 — R-77, R-78 (branche `feat/spec-08-lot1-ops`).
+    - [x] Code (2026-12-02). `pytest` : 280 passed (32 nouveaux dans
+      `back_sentaa/test_operations.py`) ; `ruff` et `black` propres.
+      - `/healthz` (base, Redis, battement Celery planifié chaque minute, panne déclarée
+        au-delà de `HEALTHZ_CELERY_MAX_AGE_SECONDS`, 300 s par défaut) pour Better Stack ;
+        `/healthz/live` (base, Redis) pour le healthcheck Docker de `web`, toutes les 30 s.
+        Celery est exclu de la sonde Docker : les workers attendent que `web` soit sain
+        (`depends_on`), l'inclure bloquerait leur redémarrage. Les deux sondes sont
+        exemptées de la redirection HTTPS (sinon curl prend le 301 pour un succès).
+      - Sentry (`back_sentaa/observability.py`, `sentry-sdk` 2.75.0) : Django, Celery, logs
+        `ERROR`. `send_default_pii` est déprécié dans cette version du SDK : remplacé par
+        `data_collection` (aucun utilisateur, cookie ni corps de requête) ; numéros de
+        téléphone masqués dans tout l'événement.
+      - Conteneur `pgbackup` (prod) : `pg_dump` + archive `media` chiffrés avec age (clé
+        publique seule sur le VPS), envoi rclone, rétention, heartbeat Better Stack.
+        `restore.sh` sert au test mensuel (`scripts/restore-test.sh`) comme à la reprise
+        après sinistre. Procédures dans `deploy/README.md`.
+      - Vérifié en local avec un serveur S3 de test (`rclone serve s3`) : sauvegarde,
+        déclenchement cron, échec sur mot de passe faux (pas de fichier partiel), test de
+        restauration complet en 12 s, échec sur clé age erronée et sur sauvegarde trop
+        ancienne.
+    - [ ] Mise en service (développeur) : bucket R2 + 2 jetons, clés age, projet Sentry et
+      ses 2 alertes, moniteurs Better Stack (`/healthz` + heartbeat), variables dans le
+      `.env` de prod **avant** le merge sur `main`.
+    - [ ] Critères d'acceptation sur l'infra réelle : test de restauration chronométré
+      depuis R2, exception de vue et de tâche visibles dans Sentry, worker arrêté ⇒ alerte
+      Better Stack en moins de 10 min.
 - [ ] SPEC-09 — Performance, produit, qualité (P1/P2)

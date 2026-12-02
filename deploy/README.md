@@ -67,6 +67,10 @@ cp /var/www/sentaa-backend-dev/.env.example /var/www/sentaa-backend-dev/.env
 clés externes voulues (`NOTCHPAY_*`, `TWILIO_*`, `CLOUDINARY_*`). `ALLOWED_HOSTS` est fixé par
 le compose (pas besoin de le mettre). Ces `.env` ne sont **jamais** commités.
 
+En prod, renseigner aussi `SENTRY_DSN` et les variables `BACKUP_*` (voir « Sauvegardes » et
+« Monitoring » plus bas) **avant** le premier démarrage : sans elles, le conteneur `pgbackup`
+refuse de démarrer et redémarre en boucle. En staging, seul `SENTRY_DSN` est utile.
+
 ### 3. TLS + gateway (une seule fois)
 
 ```bash
@@ -135,6 +139,126 @@ ssh -L 5555:localhost:5555 <user>@<vps>   # puis http://localhost:5555
 # Renouvellement TLS manuel (sinon cron)
 ./scripts/renew-ssl.sh
 ```
+
+## Sauvegardes (prod)
+
+Le conteneur `pgbackup` (`deploy/backup/`) fait chaque nuit un `pg_dump` de la base et une
+archive du volume `media`, les chiffre avec [age](https://age-encryption.org) et les envoie
+sur Cloudflare R2. Objectifs retenus : perte de données maximale (RPO) **24 h**, remise en
+ligne (RTO) **1 h**. Fréquence et rétention se règlent dans `.env` (`BACKUP_SCHEDULE`, cron
+en UTC, et `BACKUP_RETENTION_DAYS`).
+
+Le VPS ne détient que la clé **publique** age : un attaquant qui prend le serveur ne peut
+pas lire les sauvegardes déjà envoyées. La clé **privée** reste hors du VPS (gestionnaire de
+mots de passe + une copie hors ligne). La perdre rend toutes les sauvegardes illisibles.
+
+Organisation dans le bucket : `<bucket>/prod/postgres/<horodatage>.dump.age` et
+`<bucket>/prod/media/<horodatage>.tar.gz.age` (horodatage UTC, ex. `20261202T020000Z`).
+
+### Mise en place (une seule fois)
+
+1. **Clés age**, sur ton poste (pas sur le VPS) :
+   ```bash
+   docker run --rm postgres:16-alpine sh -c 'apk add -q age && age-keygen' > sentaa-backup-identity.txt
+   grep 'public key' sentaa-backup-identity.txt   # age1… → BACKUP_AGE_RECIPIENT
+   ```
+   Ranger `sentaa-backup-identity.txt` dans le gestionnaire de mots de passe, puis le
+   supprimer du disque.
+2. **Bucket R2** : Cloudflare → R2 → créer le bucket `sentaa-backups`. L'activation de R2
+   peut demander d'enregistrer un moyen de paiement, même dans l'offre gratuite (10 Go).
+3. **Deux jetons API R2** limités à ce bucket :
+   - *Object Read & Write* pour le VPS → `BACKUP_S3_ACCESS_KEY_ID` / `BACKUP_S3_SECRET_ACCESS_KEY` ;
+   - *Object Read only* pour les tests de restauration.
+   `BACKUP_S3_ENDPOINT` = `https://<account-id>.r2.cloudflarestorage.com`.
+4. **Heartbeat Better Stack** (voir « Monitoring ») → `BACKUP_HEARTBEAT_URL`.
+5. Renseigner ces variables dans `/var/www/sentaa-backend/.env`, puis :
+   ```bash
+   docker compose -f docker-compose.prod.yml up -d --build pgbackup
+   docker compose -f docker-compose.prod.yml exec pgbackup backup.sh        # première sauvegarde
+   docker compose -f docker-compose.prod.yml exec pgbackup restore.sh list  # vérifier le bucket
+   ```
+
+Pour changer de fournisseur (Backblaze B2, AWS S3…), il suffit de modifier
+`BACKUP_S3_PROVIDER` (nom de fournisseur rclone : `Cloudflare`, `AWS`, `Other`…),
+`BACKUP_S3_ENDPOINT`, `BACKUP_S3_REGION` et les clés.
+
+### Test de restauration mensuel (obligatoire)
+
+Une sauvegarde jamais restaurée n'est pas une sauvegarde. Une fois par mois, sur une
+machine jetable avec Docker (ton poste ou un petit VPS, **jamais** le VPS de prod) :
+
+```bash
+cat > restore-test.env <<'ENV'
+BACKUP_S3_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
+BACKUP_S3_BUCKET=sentaa-backups
+BACKUP_S3_ACCESS_KEY_ID=<jeton lecture seule>
+BACKUP_S3_SECRET_ACCESS_KEY=<jeton lecture seule>
+BACKUP_PREFIX=prod
+ENV
+scripts/restore-test.sh restore-test.env sentaa-backup-identity.txt   # ou un horodatage précis
+```
+
+Le script restaure la dernière sauvegarde dans un Postgres vierge, vérifie les tables
+principales et l'archive médias, échoue si la sauvegarde a plus de 26 h, affiche la durée
+totale, puis supprime tout. Noter la date et la durée dans `REFACTOR_PLAN.md` (ou le
+journal d'exploitation), puis effacer la clé privée et le fichier d'environnement.
+
+### Reprise après sinistre (perte du VPS) — objectif 1 h
+
+1. Nouveau VPS : suivre « Mise en place initiale » (étapes 1 à 3), avec le `.env` de prod
+   (gestionnaire de mots de passe). **Ne pas** lancer tout le stack.
+2. Démarrer la base seule, vide :
+   ```bash
+   cd /var/www/sentaa-backend
+   docker compose -f docker-compose.prod.yml up -d db
+   ```
+3. Copier temporairement la clé privée sur le VPS (`~/age-identity.txt`, `chmod 600`), puis
+   restaurer la base et les médias :
+   ```bash
+   docker compose -f docker-compose.prod.yml run --rm \
+     -v ~/age-identity.txt:/run/secrets/age-identity:ro \
+     pgbackup restore.sh postgres latest
+   docker compose -f docker-compose.prod.yml run --rm \
+     -v ~/age-identity.txt:/run/secrets/age-identity:ro \
+     -v sentaa-prod_media_volume:/restore/media \
+     pgbackup restore.sh media latest
+   shred -u ~/age-identity.txt
+   ```
+4. `docker compose -f docker-compose.prod.yml up -d --build`, pointer le DNS sur la nouvelle
+   IP si elle a changé, vérifier `https://api.sentaa.net/healthz`.
+5. Les paiements reçus entre la sauvegarde et la panne ne sont pas dans la base : les
+   rapprocher avec l'historique des fournisseurs de paiement (KPay, NotchPay).
+
+`restore.sh` refuse d'écraser une base qui contient déjà le schéma Django. Pour restaurer
+sur la prod existante (corruption, erreur humaine), arrêter d'abord `web`, `celery_worker`
+et `celery_beat`, puis relancer la commande avec `-e RESTORE_FORCE=1`.
+
+## Monitoring
+
+- **Sentry** (erreurs) : projet `sentaa-backend` de l'organisation `sentaa`
+  (https://sentaa.sentry.io, données hébergées dans l'UE). `SENTRY_DSN` dans le `.env` de prod
+  et de staging (un seul projet : l'environnement est fixé par le compose, la release —
+  `sentaa-backend@<commit>` — par le workflow de déploiement). DSN :
+  `sentry dsn list sentaa/sentaa-backend` ou Settings → Projects → Client Keys. Exceptions des vues, des tâches Celery et tout
+  log `ERROR` (dont les tâches escrow : reversements, réconciliations) remontent. Aucune
+  donnée personnelle : pas d'utilisateur, de cookie ni de corps de requête, numéros de
+  téléphone masqués (`back_sentaa/observability.py`).
+  Règles d'alerte à créer dans Sentry (Alerts → Create alert → Issues), envoi par email :
+  1. « Nouvelle erreur en prod » : *A new issue is created*, filtre `environment:production`.
+  2. « Erreur argent » : *The issue is seen more than 0 times in 1 minute*, filtres
+     `environment:production` et *The event's logger attribute starts with* `escrow`
+     (puis `logistics`), action toutes les 5 min au plus.
+- **Better Stack** (uptime, alertes email) :
+  1. Moniteur HTTP `https://api.sentaa.net/healthz`, attend un code 2xx, intervalle minimal
+     de l'offre gratuite. `/healthz` renvoie 503 si la base, Redis ou Celery (worker ou
+     beat arrêté depuis plus de 5 min, `HEALTHZ_CELERY_MAX_AGE_SECONDS`) est en panne.
+  2. Moniteur heartbeat « Sauvegarde prod » : période 1 jour, tolérance 2 h →
+     `BACKUP_HEARTBEAT_URL`. Alerte si aucune sauvegarde réussie dans la période, ou
+     immédiatement en cas d'échec signalé.
+  3. Facultatif : même moniteur HTTP sur `https://dev.sentaa.net/healthz`.
+- **Sondes** : `/healthz/live` (base + Redis) sert au healthcheck Docker de `web` ; elle
+  n'inclut pas Celery, sinon un worker arrêté empêcherait `web` d'être sain et donc les
+  workers de redémarrer (`depends_on`). Réponse : `{"status": "ok"|"error", "checks": {…}}`.
 
 ## Notes
 
