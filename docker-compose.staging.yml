@@ -36,6 +36,11 @@ x-app-env: &app-env
   REDIS_URL: redis://redis:6379/0
   CELERY_BROKER_URL: redis://redis:6379/2
   CELERY_RESULT_BACKEND: redis://redis:6379/2
+  # Sentry ne s'active que si SENTRY_DSN est défini dans .env (back_sentaa/observability.py).
+  SENTRY_ENVIRONMENT: staging
+  # Commit déployé, exporté par .github/workflows/deploy.yml : relie chaque erreur Sentry au
+  # déploiement qui l'a introduite.
+  SENTRY_RELEASE: ${SENTRY_RELEASE:-}
 
 services:
 
@@ -95,8 +100,10 @@ services:
     depends_on:
       db: { condition: service_healthy }
       redis: { condition: service_healthy }
+    # /healthz/live : base + Redis, sans Celery (les workers attendent que web soit sain).
+    # La sonde complète /healthz est interrogée de l'extérieur par Better Stack.
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/categories/"]
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8000/healthz/live"]
       interval: 30s
       timeout: 10s
       retries: 3

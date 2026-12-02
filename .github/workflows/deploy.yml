@@ -112,6 +112,7 @@ jobs:
 
             git fetch origin
             git reset --hard origin/dev
+            export SENTRY_RELEASE="sentaa-backend@$(git rev-parse --short HEAD)"
 
             # web (RUN_MIGRATIONS=true) joue migrate + collectstatic via entrypoint.sh au démarrage.
             docker compose -f docker-compose.staging.yml build
@@ -145,6 +146,7 @@ jobs:
 
             git fetch origin
             git reset --hard origin/main
+            export SENTRY_RELEASE="sentaa-backend@$(git rev-parse --short HEAD)"
 
             docker compose -f docker-compose.prod.yml build
             docker compose -f docker-compose.prod.yml up -d --remove-orphans

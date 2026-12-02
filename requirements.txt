@@ -73,6 +73,7 @@ requests==2.34.2
 rpds-py==0.30.0
 ruff==0.11.7
 s3transfer==0.16.0
+sentry-sdk==2.75.0
 setuptools==80.10.2
 six==1.17.0
 sqlparse==0.5.5
