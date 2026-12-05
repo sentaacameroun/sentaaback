@@ -10,9 +10,14 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 
-from pathlib import Path
-from dotenv import load_dotenv
 import os
+from datetime import timedelta
+from pathlib import Path
+
+from celery.schedules import crontab
+from dotenv import load_dotenv
+
+from back_sentaa.admin_ui import UNFOLD  # noqa: F401  (lu par django-unfold)
 
 load_dotenv()
 
@@ -28,101 +33,248 @@ SECRET_KEY = os.getenv("SECRET_KEY")
 
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.getenv("DEBUG", "False").lower() == "true"
 
-ALLOWED_HOSTS = ["sentaaback.onrender.com", "localhost"]
+ALLOWED_HOSTS = os.getenv("ALLOWED_HOSTS", "sentaaback.onrender.com,localhost").split(
+    ","
+)
 
 
 # Application definition
 
 INSTALLED_APPS = [
-    'jazzmin',
-    'django.contrib.admin',
-    'django.contrib.auth',
-    'django.contrib.contenttypes',
-    'django.contrib.sessions',
-    'django.contrib.messages',
-    'django.contrib.staticfiles',
-    
-
-
-    'phonenumber_field',
-    'rest_framework_simplejwt',
-    'corsheaders',
-    'django_filters',
-    'drf_spectacular',
-    'rest_framework',
-    'drf_yasg',
-
-    'jobs',
-    'marketplace',
-    'logistics',
-    'users',
-    'escrow',
-    
+    # django-unfold doit précéder django.contrib.admin (surcharge de ses templates).
+    "unfold",
+    "django.contrib.admin",
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
+    "django.contrib.messages",
+    "channels",
+    "django.contrib.staticfiles",
+    "phonenumber_field",
+    "rest_framework_simplejwt",
+    "rest_framework_simplejwt.token_blacklist",
+    "corsheaders",
+    "django_filters",
+    "drf_spectacular",
+    "rest_framework",
+    "axes",
+    "cloudinary",
+    "jobs",
+    "marketplace",
+    "logistics",
+    "users",
+    "escrow",
+    "chat",
+    "notifications",
+    "companies",
 ]
-CRISPY_TEMPLATE_PACK = "bootstrap4"
 
 MIDDLEWARE = [
-    'django.middleware.security.SecurityMiddleware',
-    'whitenoise.middleware.WhiteNoiseMiddleware',
-    'django.contrib.sessions.middleware.SessionMiddleware',
-    'django.middleware.common.CommonMiddleware',
-    'django.middleware.csrf.CsrfViewMiddleware',
-    'django.contrib.auth.middleware.AuthenticationMiddleware',
-    'django.contrib.messages.middleware.MessageMiddleware',
-    'django.middleware.clickjacking.XFrameOptionsMiddleware',
-    "django.middleware.cache.UpdateCacheMiddleware",
-    "django.middleware.cache.FetchFromCacheMiddleware",
+    "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
+    "corsheaders.middleware.CorsMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.common.CommonMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "django.middleware.locale.LocaleMiddleware",
+    "axes.middleware.AxesMiddleware",
+]
+# Note : UpdateCacheMiddleware/FetchFromCacheMiddleware ("per-site cache") ont été retirés :
+# ce pattern sert du contenu anonyme identique à tout le monde, et sur une API DRF authentifiée
+# par JWT (pas par cookie de session), il rejouait la réponse mise en cache du premier utilisateur
+# à tous les suivants sur la même URL — une fuite de données entre utilisateurs.
+
+CORS_ALLOWED_ORIGINS = [
+    origin for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",") if origin
 ]
 
-ROOT_URLCONF = 'back_sentaa.urls'
+ROOT_URLCONF = "back_sentaa.urls"
 
 TEMPLATES = [
     {
-        'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [],
-        'APP_DIRS': True,
-        'OPTIONS': {
-            'context_processors': [
-                'django.template.context_processors.request',
-                'django.contrib.auth.context_processors.auth',
-                'django.contrib.messages.context_processors.messages',
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "DIRS": [BASE_DIR / "templates"],
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.request",
+                "django.contrib.auth.context_processors.auth",
+                "django.contrib.messages.context_processors.messages",
             ],
         },
     },
 ]
 
-WSGI_APPLICATION = 'back_sentaa.wsgi.application'
+WSGI_APPLICATION = "back_sentaa.wsgi.application"
+ASGI_APPLICATION = "back_sentaa.asgi.application"
 
-AUTH_USER_MODEL = 'users.User' 
-
-REST_FRAMEWORK = {
-    'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
-    ),
-    'DEFAULT_PERMISSION_CLASSES': [
-        'rest_framework.permissions.IsAuthenticated',
-    ],
-    'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
+# Redis : channel layer pour Channels (chat + suivi coursier temps réel).
+# Réutilisé par CACHES (durcissement prod). Le broker/backend Celery ci-dessous utilise une
+# DB Redis logique distincte (/2) sur la même instance pour ne pas mélanger les espaces de clés.
+REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
+CHANNEL_LAYERS = {
+    "default": {
+        "BACKEND": "channels_redis.core.RedisChannelLayer",
+        "CONFIG": {"hosts": [REDIS_URL]},
+    }
 }
 
-# CACHES = {
-#     "default": {
-#         "BACKEND": "django_redis.cache.RedisCache",
-#         "LOCATION": os.getenv("REDIS_URL", default="redis://127.0.0.1:6379/1"),
-#         "OPTIONS": {
-#             "CLIENT_CLASS": "django_redis.client.DefaultClient",
-#         }
-#     }
-# }
+
+CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL") or (
+    REDIS_URL.rsplit("/", 1)[0] + "/2"
+)
+CELERY_RESULT_BACKEND = os.getenv("CELERY_RESULT_BACKEND") or CELERY_BROKER_URL
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TASK_SERIALIZER = "json"
+CELERY_RESULT_SERIALIZER = "json"
+CELERY_TIMEZONE = "UTC"
+# Sans ça (défaut Celery), une tâche est acquittée AVANT exécution : si le worker meurt
+# pendant le traitement (OOM-kill, déploiement, `docker stop`), la tâche est perdue
+# silencieusement — jamais retentée, aucune trace. Avec acks_late, elle n'est acquittée
+# qu'après succès/échec, et redistribuée si le worker disparaît en cours de route
+# (`task_reject_on_worker_lost` couvre le cas où le worker part sans même relever
+# d'exception, ex. SIGKILL). Toutes les tâches de `notifications/tasks.py` tolèrent le
+# doublon que ça peut introduire (au pire un push ou un rappel renvoyé deux fois) — sauf
+# `send_weekly_newsletter`, qui n'a pas de garde d'idempotence par destinataire : une
+# redistribution après exécution partielle peut renvoyer la newsletter à des abonnés déjà
+# notifiés (nuisance, pas une perte de données).
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+# Modules de tâches hors des apps Django (autodiscover ne les trouve pas).
+CELERY_IMPORTS = ("back_sentaa.health",)
+
+CELERY_BEAT_SCHEDULE = {
+    # Battement lu par /healthz (back_sentaa/health.py) : s'il vieillit, beat ou les workers
+    # sont arrêtés. `expires` évite qu'une file de battements en retard ne s'exécute d'un
+    # coup au redémarrage du worker et ne masque la durée réelle de la panne.
+    "celery-heartbeat": {
+        "task": "back_sentaa.health.celery_heartbeat",
+        "schedule": 60.0,
+        "options": {"expires": 55},
+    },
+    "check-pending-escrow-payments": {
+        "task": "notifications.tasks.check_pending_escrow_payments",
+        "schedule": crontab(minute=0),  # toutes les heures
+    },
+    "check-pending-reception-confirmations": {
+        "task": "notifications.tasks.check_pending_reception_confirmations",
+        "schedule": crontab(hour=7, minute=0),  # 1x/jour, ~8h WAT (TIME_ZONE=UTC)
+    },
+    "check-pending-job-applications": {
+        "task": "notifications.tasks.check_pending_job_applications",
+        "schedule": crontab(hour=7, minute=30),  # 1x/jour, ~8h30 WAT
+    },
+    "send-weekly-newsletter": {
+        "task": "notifications.tasks.send_weekly_newsletter",
+        "schedule": crontab(hour=7, minute=0, day_of_week=1),  # lundi matin, ~8h WAT
+    },
+    # Réconciliation des reversements Mobile Money bloqués (BLOQUANT #12) : les transferts
+    # sont asynchrones et sans webhook de statut → cette tâche interroge /transfers/{ref}.
+    "reconcile-pending-payouts": {
+        "task": "escrow.tasks.reconcile_pending_payouts",
+        "schedule": crontab(minute="*/15"),  # tous les quarts d'heure
+    },
+    # Réconciliation des collectes (paiement acheteur) restées `pending` trop longtemps —
+    # symétrique de reconcile-pending-payouts, côté entrée d'argent (voir escrow/models.py,
+    # contrainte unique_pending_collect_per_order, et escrow/tasks.py::reconcile_pending_
+    # collects). Cadence plus rapprochée que les payouts : un acheteur bloqué par le slot
+    # unique attend activement de pouvoir retenter son paiement, contrairement à un
+    # reversement où c'est Senta'a qui doit relancer.
+    "reconcile-pending-collects": {
+        "task": "escrow.tasks.reconcile_pending_collects",
+        "schedule": crontab(minute="*/10"),
+    },
+}
+
+# Seuils des rappels (notifications/tasks.py), ajustables sans redéploiement de code.
+ESCROW_PENDING_REMINDER_HOURS = int(os.getenv("ESCROW_PENDING_REMINDER_HOURS", "24"))
+RECEPTION_REMINDER_DAYS = int(os.getenv("RECEPTION_REMINDER_DAYS", "3"))
+APPLICATION_REMINDER_DAYS = int(os.getenv("APPLICATION_REMINDER_DAYS", "5"))
+
+# Réconciliation des reversements (escrow/tasks.py) : délai avant de considérer un transfert
+# `pending` comme bloqué, et nombre max de re-vérifications avant escalade manuelle (borne le
+# retry — pas de boucle infinie silencieuse).
+PAYOUT_RECONCILIATION_MINUTES = int(os.getenv("PAYOUT_RECONCILIATION_MINUTES", "30"))
+PAYOUT_RECONCILIATION_MAX_ATTEMPTS = int(
+    os.getenv("PAYOUT_RECONCILIATION_MAX_ATTEMPTS", "5")
+)
+
+# Réconciliation/reprise des collectes (escrow/tasks.py::reconcile_pending_collects,
+# escrow/views.py::initiate_payment) : délai avant de considérer une collecte `pending` comme
+# abandonnée. En dessous du seuil, `initiate_payment` renvoie la session existante à l'acheteur
+# (reprise) ; au-dessus, la ligne est clôturée (`failed`) pour libérer le slot unique par
+# commande et permettre une nouvelle tentative. Même borne de tentatives que les payouts (pas
+# de retry infini silencieux).
+COLLECT_RECONCILIATION_MINUTES = int(os.getenv("COLLECT_RECONCILIATION_MINUTES", "30"))
+COLLECT_RECONCILIATION_MAX_ATTEMPTS = int(
+    os.getenv("COLLECT_RECONCILIATION_MAX_ATTEMPTS", "5")
+)
+
+# /healthz (back_sentaa/health.py) : âge maximal du battement Celery avant de déclarer la
+# panne. Avec une sonde externe toutes les 3 min, un worker arrêté est signalé en moins de
+# 10 min.
+HEALTHZ_CELERY_MAX_AGE_SECONDS = int(os.getenv("HEALTHZ_CELERY_MAX_AGE_SECONDS", "300"))
+
+AUTH_USER_MODEL = "users.User"
+# Destination après connexion à l'admin : le formulaire django-unfold ne transmet pas
+# `next`, Django se rabattrait sur /accounts/profile/ (404). L'API (JWT) n'est pas concernée.
+LOGIN_REDIRECT_URL = "admin:index"
+
+# django-axes protège le formulaire de connexion Django admin (via authenticate()) contre le
+# brute-force. Le flux OTP de l'API (custom, pas d'appel à authenticate()) est protégé séparément
+# par le throttle scope 'otp' ci-dessous.
+AUTHENTICATION_BACKENDS = [
+    "axes.backends.AxesStandaloneBackend",
+    "django.contrib.auth.backends.ModelBackend",
+]
+AXES_FAILURE_LIMIT = int(os.getenv("AXES_FAILURE_LIMIT", "5"))
+AXES_COOLOFF_TIME = int(os.getenv("AXES_COOLOFF_TIME", "1"))  # heures
+
+REST_FRAMEWORK = {
+    "DEFAULT_AUTHENTICATION_CLASSES": (
+        "rest_framework_simplejwt.authentication.JWTAuthentication",
+    ),
+    "DEFAULT_PERMISSION_CLASSES": [
+        "rest_framework.permissions.IsAuthenticated",
+    ],
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "DEFAULT_THROTTLE_CLASSES": [
+        "rest_framework.throttling.AnonRateThrottle",
+        "rest_framework.throttling.UserRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": "100/day",
+        "user": "1000/day",
+        "otp": "5/min",
+        "delivery_confirmation": "5/min",
+    },
+    "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
+    "PAGE_SIZE": 20,
+}
+
+# JWT (SimpleJWT). Durées de vie explicites au lieu des défauts implicites :
+# access court (limite la fenêtre d'un token volé), refresh plus long (confort).
+# ROTATE_REFRESH_TOKENS : chaque refresh émet un nouveau refresh token ;
+# BLACKLIST_AFTER_ROTATION blackliste l'ancien (nécessite l'app token_blacklist,
+# ajoutée à INSTALLED_APPS) — un refresh token rejoué après rotation est refusé.
+# Le logout (users/views.py::LogoutView) blackliste explicitement le refresh fourni.
+SIMPLE_JWT = {
+    "ACCESS_TOKEN_LIFETIME": timedelta(minutes=30),
+    "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
+}
+
 CACHES = {
     "default": {
-        "BACKEND": "django.core.cache.backends.db.DatabaseCache",
-        "LOCATION": "cache_table",
-        "TIMEOUT": 600,
-        "OPTIONS": {"MAX_ENTRIES": 1000},
+        "BACKEND": "django_redis.cache.RedisCache",
+        "LOCATION": REDIS_URL,
+        "OPTIONS": {"CLIENT_CLASS": "django_redis.client.DefaultClient"},
     }
 }
 
@@ -141,99 +293,32 @@ DATABASES = {
     }
 }
 
-JAZZMIN_SETTINGS = {
-    # Titres et branding
-    "site_title": "Senta'a Admin",
-    "site_header": "Senta'a",
-    "site_brand": "Senta'a Dashboard",
-    "site_logo": "img/logo_sentaa.png",
-    "login_logo": "img/logo_sentaa.png",
-    "site_logo_classes": "img-circle elevation-3",
-    "welcome_sign": "Bienvenue sur le portail Senta'a",
-    "copyright": "Senta'a Ltd",
-    "search_model": ["users.User", "marketplace.Listing"],
-    "user_avatar": None,
-
-    # Interface
-    "show_sidebar": True,
-    "navigation_expanded": True,
-    "hide_apps": [],
-    "hide_models": [],
-    
-    # Icônes
-    "icons": {
-        "users.User": "fas fa-user-shield",
-        "users.Group": "fas fa-users-cog",
-        "marketplace.Listing": "fas fa-store",
-        "escrow.Order": "fas fa-wallet",
-        "jobs.JobOffer": "fas fa-briefcase",
-        "auth": "fas fa-lock",
-        "admin.LogEntry": "fas fa-history",
-    },
-    
-    # Permet d'afficher/masquer le mot de passe
-    "show_ui_builder": False,
-    "changeform_format": "horizontal_tabs",
-    "related_modal_active": True,
-    
-    # Amélioration des messages d'erreur
-    # chemins mis à jour après réorganisation des fichiers statiques
-    "custom_css": "css/admin_custom.css",
-    "custom_js": "js/admin_custom.js",
-}
-
-JAZZMIN_UI_TWEAKS = {
-    "theme": "flatly",
-    "dark_mode_theme": None, # Désactive le thème sombre
-    "default_theme_mode": "light",
-    
-    # Couleurs Senta'a
-    "brand_colour": "navbar-white", # Fond blanc pour le logo
-    "accent": "accent-success", # Vert pour les focus
-    
-    # Navbar : on passe en LIGHT
-    "navbar": "navbar-white navbar-light", 
-    "no_navbar_border": False,
-    
-    # Sidebar : on passe en LIGHT
-    "sidebar": "sidebar-light-success", # "light" au lieu de "dark"
-    "sidebar_nav_child_indent": True,
-    "sidebar_nav_flat_style": True,
-    
-    "theme_switcher": False, # On cache le bouton lune/soleil
-    "button_classes": {
-        "primary": "btn-outline-primary",
-        "success": "btn-success",
-    },
-}
-
-
 # Password validation
 # https://docs.djangoproject.com/en/6.0/ref/settings/#auth-password-validators
 
 AUTH_PASSWORD_VALIDATORS = [
     {
-        'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator',
+        "NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator",
     },
     {
-        'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator',
+        "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
     },
     {
-        'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator',
+        "NAME": "django.contrib.auth.password_validation.CommonPasswordValidator",
     },
     {
-        'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator',
+        "NAME": "django.contrib.auth.password_validation.NumericPasswordValidator",
     },
-]   
+]
 
 SPECTACULAR_SETTINGS = {
-    'TITLE': "Senta'a API",
-    'DESCRIPTION': "Backend de la marketplace sécurisée Senta'a (Cameroun)",
-    'VERSION': '1.0.0',
-    'SERVE_INCLUDE_SCHEMA': False,
-    'COMPONENT_SPLIT_PATCH': True,
-    'TAGS': [
-        {'name': 'Authentification', 'description': 'Gestion des comptes et OTP'},
+    "TITLE": "Senta'a API",
+    "DESCRIPTION": "Backend de la marketplace sécurisée Senta'a (Cameroun)",
+    "VERSION": "1.0.0",
+    "SERVE_INCLUDE_SCHEMA": False,
+    "COMPONENT_SPLIT_PATCH": True,
+    "TAGS": [
+        {"name": "Authentification", "description": "Gestion des comptes et OTP"},
     ],
 }
 # Internationalization
@@ -267,8 +352,164 @@ STATICFILES_FINDERS = [
     "django.contrib.staticfiles.finders.FileSystemFinder",
     "django.contrib.staticfiles.finders.AppDirectoriesFinder",
 ]
-STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
 
 MEDIA_ROOT = os.path.join(BASE_DIR, "media")
 MEDIA_URL = "/media/"
 
+# Stockage média (images d'annonces, CV) : sur S3 si configuré, sinon disque local (dev).
+# Sur Render, le disque est éphémère — sans S3, les fichiers uploadés sont perdus à chaque redeploy.
+AWS_STORAGE_BUCKET_NAME = os.getenv("AWS_STORAGE_BUCKET_NAME", "")
+AWS_S3_REGION_NAME = os.getenv("AWS_S3_REGION_NAME", "")
+AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID", "")
+AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY", "")
+AWS_S3_ENDPOINT_URL = os.getenv(
+    "AWS_S3_ENDPOINT_URL", ""
+)  # pour un provider S3-compatible
+AWS_DEFAULT_ACL = None
+AWS_S3_FILE_OVERWRITE = False
+
+# Variante "Compressed" (gzip/brotli, sans hash de contenu) : la variante "Manifest" échoue
+# au collectstatic dès qu'un asset tiers référence un .map absent de son package.
+STORAGES = {
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedStaticFilesStorage",
+    },
+    "default": (
+        {"BACKEND": "storages.backends.s3boto3.S3Boto3Storage"}
+        if AWS_STORAGE_BUCKET_NAME
+        else {"BACKEND": "django.core.files.storage.FileSystemStorage"}
+    ),
+}
+
+# Cloudinary : stockage des IMAGES uniquement (logos entreprise, icônes catégorie, photos
+# d'annonces, pièce d'identité coursier — voir les champs `CloudinaryField` dans
+# users/marketplace/companies/models.py et la validation/URLs partagées dans common/images/).
+# Les autres fichiers (CV en PDF, jobs.JobApplication.cv_file) restent sur le stockage
+# ci-dessus (S3/local) : ce n'est pas de l'image, ça n'a pas sa place sur le plan gratuit
+# Cloudinary dont le quota (25 crédits/mois) est déjà dimensionné pour les seules images.
+# "cloudinary" dans INSTALLED_APPS ci-dessus est nécessaire pour que le SDK lise ce dict.
+CLOUDINARY = {
+    "cloud_name": os.getenv("CLOUDINARY_CLOUD_NAME", ""),
+    "api_key": os.getenv("CLOUDINARY_API_KEY", ""),
+    "api_secret": os.getenv("CLOUDINARY_API_SECRET", ""),
+    "secure": True,
+}
+# Préfixe de dossier Cloudinary (organisation uniquement — le quota du plan gratuit est
+# partagé par COMPTE, pas par dossier ; utiliser un compte distinct pour dev/staging si on
+# veut vraiment isoler la consommation d'un environnement de test).
+CLOUDINARY_FOLDER_PREFIX = os.getenv("CLOUDINARY_FOLDER_PREFIX", "sentaa")
+
+# HTTPS / cookies sécurisés : uniquement en prod (DEBUG=False), sinon le dev local en HTTP casse.
+if not DEBUG:
+    SECURE_SSL_REDIRECT = True
+    SECURE_PROXY_SSL_HEADER = (
+        "HTTP_X_FORWARDED_PROTO",
+        "https",
+    )  # nécessaire derrière le proxy Render
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = int(
+        os.getenv("SECURE_HSTS_SECONDS", 60 * 60 * 24 * 30)
+    )  # 30 jours
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
+    # Le healthcheck Docker interroge les sondes en HTTP sur localhost : sans cette exemption,
+    # il recevrait une redirection 301 vers HTTPS, que curl considère comme un succès.
+    SECURE_REDIRECT_EXEMPT = [r"^healthz(/live)?$"]
+
+# Fournisseur Mobile Money actif (architecture multi-provider, voir
+# escrow/services/providers/) : "kpay" (intégrateur principal) ou "notchpay" (fournisseur
+# historique, conservé — ses webhooks avaient un problème de fiabilité en prod). Un seul actif
+# à la fois pour toute NOUVELLE opération ; les transactions déjà en cours gardent le
+# fournisseur qui les a traitées (`PaymentTransaction.provider`), y compris pour la
+# réconciliation (escrow/tasks.py) — changer cette variable n'affecte pas les paiements déjà
+# initiés avec l'autre fournisseur.
+PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "kpay")
+
+# KPay (agrégateur Mobile Money multi-pays — intégrateur principal, voir PAYMENT_PROVIDER
+# ci-dessus). Clés générées depuis l'écran "Applications" du dashboard KPay.
+# https://kpay.site/documentation
+KPAY_BASE_URL = os.getenv("KPAY_BASE_URL", "https://admin.kpay.site")
+KPAY_API_KEY = os.getenv("KPAY_API_KEY", "")
+KPAY_SECRET_KEY = os.getenv("KPAY_SECRET_KEY", "")
+# Secret HMAC-SHA256 vérifiant la signature `X-KPAY-Signature` du webhook (escrow/views.py),
+# configuré dans le dashboard KPay. Vide = pas de vérification de signature (dev/tests) ; la
+# re-vérification via l'API (verify_payment) reste la mitigation — même politique que
+# NOTCHPAY_WEBHOOK_HASH ci-dessous.
+KPAY_WEBHOOK_SECRET = os.getenv("KPAY_WEBHOOK_SECRET", "")
+
+# NotchPay (agrégateur Mobile Money : MTN MoMo + Orange Money Cameroun) — fournisseur
+# historique, toujours supporté (voir PAYMENT_PROVIDER).
+NOTCHPAY_BASE_URL = os.getenv("NOTCHPAY_BASE_URL", "https://api.notchpay.co")
+NOTCHPAY_PUBLIC_KEY = os.getenv("NOTCHPAY_PUBLIC_KEY", "")
+NOTCHPAY_PRIVATE_KEY = os.getenv("NOTCHPAY_PRIVATE_KEY", "")
+# « Webhook hash » NotchPay : secret HMAC-SHA256 vérifiant la signature `x-notch-signature`
+# du webhook (escrow/views.py). Vide = pas de vérification de signature (dev/tests), la
+# re-vérification via l'API reste la mitigation. Voir REFACTOR_PLAN.md (PR 5).
+NOTCHPAY_WEBHOOK_HASH = os.getenv("NOTCHPAY_WEBHOOK_HASH", "")
+
+# SMS OTP : "console" (défaut, log local, pas d'appel réseau — dev/tests) ou "twilio" (prod)
+SMS_BACKEND = os.getenv("SMS_BACKEND", "console")
+TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
+TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "")
+TWILIO_FROM_NUMBER = os.getenv("TWILIO_FROM_NUMBER", "")
+
+# Email (rappels + newsletter, voir notifications/) : SMTP générique si EMAIL_HOST est
+# renseigné, sinon backend "console" (log local, pas d'appel réseau — dev/tests).
+EMAIL_HOST = os.getenv("EMAIL_HOST", "")
+if EMAIL_HOST:
+    EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+    EMAIL_PORT = int(os.getenv("EMAIL_PORT", "587"))
+    EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
+    EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
+    EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "True").lower() == "true"
+else:
+    EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
+DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "no-reply@senta-a.com")
+
+# Domaine public du backend : sert à construire des URLs ABSOLUES dans les emails (logo
+# statique, lien de désinscription newsletter) — un client mail ne connaît pas la même
+# origine qu'un navigateur, `static()`/`reverse()` seuls ne renvoient qu'un chemin relatif.
+# Doit rester cohérent avec ALLOWED_HOSTS (voir plus haut).
+BACKEND_PUBLIC_URL = os.getenv(
+    "BACKEND_PUBLIC_URL", "https://sentaaback.onrender.com"
+).rstrip("/")
+
+# Mention légale (pied de page email newsletter, anti-spam CAN-SPAM/RGPD — voir
+# notifications/emails.py). Ville/pays uniquement : pas d'adresse postale précise disponible
+# pour l'instant.
+COMPANY_POSTAL_ADDRESS = os.getenv("COMPANY_POSTAL_ADDRESS", "Douala, Cameroun")
+
+# Firebase Cloud Messaging (push notifications, voir notifications/) : contenu JSON complet
+# du compte de service (PAS un chemin de fichier — volontaire, pour ne jamais avoir à déposer
+# ce fichier sur le VPS), lu depuis l'environnement — jamais codé en dur, secret au même titre
+# que les clés NotchPay ci-dessus (voir .claude/rules/push-notifications.md). Vide en
+# dev/tests : notifications/services/push.py lève explicitement si un envoi est tenté sans
+# credentials, plutôt que d'échouer silencieusement.
+GOOGLE_APPLICATION_CREDENTIALS = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+
+# Logging : sortie console structurée, lisible via `docker logs` / `docker compose logs`.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "standard": {"format": "%(asctime)s [%(levelname)s] %(name)s: %(message)s"},
+    },
+    "handlers": {
+        "console": {"class": "logging.StreamHandler", "formatter": "standard"},
+    },
+    "root": {"handlers": ["console"], "level": os.getenv("DJANGO_LOG_LEVEL", "INFO")},
+}
+
+# Sentry (SPEC-08, R-78) : actif seulement si SENTRY_DSN est défini. Voir
+# back_sentaa/observability.py (aucune donnée personnelle envoyée, numéros masqués).
+SENTRY_DSN = os.getenv("SENTRY_DSN", "")
+if SENTRY_DSN:
+    from back_sentaa.observability import init_sentry
+
+    init_sentry(
+        dsn=SENTRY_DSN,
+        environment=os.getenv("SENTRY_ENVIRONMENT", "production"),
+        release=os.getenv("SENTRY_RELEASE", ""),
+        traces_sample_rate=float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0")),
+    )

@@ -1,0 +1,250 @@
+# Stack PROD (branche main -> https://api.sentaa.net). Projet Compose : sentaa-prod.
+# Le TLS et le routage par domaine sont assurés par la gateway partagée (docker-compose.gateway.yml).
+# Ce stack expose uniquement son nginx interne sur 127.0.0.1:8001 (loopback -> invisible d'internet).
+#
+#   docker compose -f docker-compose.prod.yml up -d
+#
+# Isolation réseau : db/redis sur `backend` (internal: true -> pas d'accès internet) ; web/celery
+# sur `frontend` + `backend` (internet requis : NotchPay, Twilio, Cloudinary).
+name: sentaa-prod
+
+networks:
+  frontend:
+    driver: bridge
+  backend:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres_data:
+  redis_data:
+  static_volume:
+  media_volume:
+  celery_beat_data:
+  pgbackup_data:
+
+x-app-build: &app-build
+  build:
+    context: .
+    dockerfile: Dockerfile
+
+# Variables communes à web + celery_* (Django lit POSTGRES_PASS ; le conteneur db lit
+# POSTGRES_PASSWORD -> même valeur, source unique dans .env).
+x-app-env: &app-env
+  POSTGRES_DB: ${POSTGRES_DB:-sentaa}
+  POSTGRES_USER: ${POSTGRES_USER:-sentaa}
+  POSTGRES_PASS: ${POSTGRES_PASSWORD}
+  POSTGRES_HOST: db
+  POSTGRES_PORT: "5432"
+  # Les 3 forcés explicitement : sinon un .env qui définit CELERY_BROKER_URL/RESULT_BACKEND
+  # (ex. valeur loopback de .env.example, pour l'usage hors Docker) prend le pas sur REDIS_URL
+  # et pointe les workers vers 127.0.0.1 au lieu du service `redis` du réseau `backend`.
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/2
+  CELERY_RESULT_BACKEND: redis://redis:6379/2
+  # Sentry ne s'active que si SENTRY_DSN est défini dans .env (back_sentaa/observability.py).
+  SENTRY_ENVIRONMENT: production
+  # Commit déployé, exporté par .github/workflows/deploy.yml : relie chaque erreur Sentry au
+  # déploiement qui l'a introduite.
+  SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+
+services:
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    networks: [backend]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sentaa}
+      POSTGRES_USER: ${POSTGRES_USER:-sentaa}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentaa} -d ${POSTGRES_DB:-sentaa}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 512M }
+        reservations: { memory: 256M }
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks: [backend]
+    # volatile-lru : n'évince que les clés cache (avec TTL), jamais les messages broker/channel.
+    command: >
+      redis-server
+      --appendonly yes
+      --maxmemory 256mb
+      --maxmemory-policy volatile-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 320M }
+
+  web:
+    <<: *app-build
+    restart: unless-stopped
+    networks: [frontend, backend]
+    env_file: [.env]
+    environment:
+      <<: *app-env
+      # web est le SEUL à migrer/collectstatic (entrypoint.sh) -> pas de migrate concurrent.
+      RUN_MIGRATIONS: "true"
+      ALLOWED_HOSTS: "api.sentaa.net,localhost,127.0.0.1"
+      DEBUG: "False"
+    volumes:
+      - static_volume:/app/staticfiles
+      - media_volume:/app/media
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    # /healthz/live : base + Redis, sans Celery (les workers attendent que web soit sain).
+    # La sonde complète /healthz est interrogée de l'extérieur par Better Stack.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8000/healthz/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { cpus: '2.0', memory: 1G }
+        reservations: { memory: 512M }
+
+  celery_worker:
+    <<: *app-build
+    restart: unless-stopped
+    networks: [frontend, backend]
+    command: >
+      celery -A back_sentaa worker
+      --loglevel=warning
+      --concurrency=${CELERY_CONCURRENCY:-4}
+      --max-tasks-per-child=200
+    env_file: [.env]
+    environment:
+      <<: *app-env
+    volumes:
+      - media_volume:/app/media
+    depends_on:
+      web: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A back_sentaa inspect ping || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 384M }
+        reservations: { memory: 256M }
+
+  celery_beat:
+    <<: *app-build
+    restart: unless-stopped
+    networks: [backend]
+    command: >
+      celery -A back_sentaa beat
+      --loglevel=warning
+      --schedule=/data/celerybeat-schedule
+    env_file: [.env]
+    environment:
+      <<: *app-env
+    volumes:
+      - celery_beat_data:/data
+    depends_on:
+      web: { condition: service_healthy }
+    healthcheck:
+      disable: true
+    deploy:
+      resources:
+        limits: { cpus: '0.25', memory: 128M }
+
+  flower:
+    <<: *app-build
+    restart: unless-stopped
+    networks: [backend]
+    command: >
+      celery -A back_sentaa flower
+      --port=5555
+      --basic_auth=${FLOWER_USER:-admin}:${FLOWER_PASSWORD:-changeme}
+    env_file: [.env]
+    environment:
+      <<: *app-env
+    # Accès monitoring via tunnel SSH uniquement : ssh -L 5555:localhost:5555 <user>@<vps>
+    ports:
+      - "127.0.0.1:5555:5555"
+    depends_on:
+      redis: { condition: service_healthy }
+    healthcheck:
+      disable: true
+    deploy:
+      resources:
+        limits: { cpus: '0.25', memory: 128M }
+
+  # Sauvegarde quotidienne chiffrée de Postgres + médias vers le stockage objet (Cloudflare R2
+  # par défaut). Voir deploy/backup/ et la section « Sauvegardes » de deploy/README.md.
+  # Variables listées une à une (pas d'env_file) : ce conteneur n'a pas besoin des secrets
+  # applicatifs (clés de paiement, JWT…).
+  pgbackup:
+    build:
+      context: ./deploy/backup
+    restart: unless-stopped
+    # backend : accès à db ; frontend : accès internet vers le stockage objet.
+    networks: [frontend, backend]
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-sentaa}
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB:-sentaa}
+      BACKUP_PREFIX: prod
+      BACKUP_SCHEDULE: ${BACKUP_SCHEDULE:-0 2 * * *}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-30}
+      BACKUP_MEDIA: ${BACKUP_MEDIA:-true}
+      BACKUP_AGE_RECIPIENT: ${BACKUP_AGE_RECIPIENT:-}
+      BACKUP_HEARTBEAT_URL: ${BACKUP_HEARTBEAT_URL:-}
+      BACKUP_S3_PROVIDER: ${BACKUP_S3_PROVIDER:-Cloudflare}
+      BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+      BACKUP_S3_REGION: ${BACKUP_S3_REGION:-auto}
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      BACKUP_S3_ACCESS_KEY_ID: ${BACKUP_S3_ACCESS_KEY_ID:-}
+      BACKUP_S3_SECRET_ACCESS_KEY: ${BACKUP_S3_SECRET_ACCESS_KEY:-}
+    volumes:
+      - media_volume:/backup-sources/media:ro
+      # Fichiers temporaires du dump (hors couche du conteneur).
+      - pgbackup_data:/tmp
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      disable: true
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 256M }
+
+  # Nginx interne prod : sert /static/ + /media/ et proxifie vers web. TLS géré par la gateway.
+  nginx:
+    image: nginx:stable-alpine
+    restart: unless-stopped
+    networks: [frontend]
+    ports:
+      - "127.0.0.1:8001:80"
+    volumes:
+      - ./nginx/nginx.prod.conf:/etc/nginx/nginx.conf:ro
+      - static_volume:/app/staticfiles:ro
+      - media_volume:/app/media:ro
+    depends_on:
+      web: { condition: service_healthy }
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 64M }

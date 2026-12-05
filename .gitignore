@@ -1,3 +1,10 @@
+# Firebase service-account credentials (push notifications, notifications/) — secret au
+# même titre que les clés NotchPay, jamais commité (voir .claude/rules/push-notifications.md).
+# GOOGLE_APPLICATION_CREDENTIALS attend le JSON en variable d'env, pas un fichier sur disque.
+*adminsdk*.json
+*serviceAccount*.json
+firebase-adminsdk*.json
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -155,13 +162,19 @@ poetry.lock
 mp3_files/
 
 staticfiles/
-
-ekila_streams/local_settings.py
+.**
 
 static/local_img/
 static_files/django_extensions/
 static_files/admin/
 static_files/summernote/
 .env
+
+# Le glob « .** » (plus haut) masque tout chemin commençant par un point, y compris les
+# workflows GitHub Actions. On les ré-inclut explicitement, sinon .github/workflows/deploy.yml
+# ne serait jamais versionné ni exécuté par GitHub.
+!.github/
+!.github/workflows/
+!.github/workflows/*.yml
 
 **/*Zone.Identifier
