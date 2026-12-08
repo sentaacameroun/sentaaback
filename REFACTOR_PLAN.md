@@ -592,6 +592,30 @@ ici.
     - La suite de tests semble envoyer des événements à un vrai DSN Sentry quand le `.env`
       local en définit un (« Sentry is attempting to send 1 pending events ») : neutraliser
       `SENTRY_DSN` dans `conftest.py` (SPEC-08).
+  - [x] Lot 2 — R-65, extraction en service (branche `feat/spec-03-lot2-collect-service`).
+    - [x] Code (2026-12-08). `_reserve_collect_slot`, `_resolve_stale_pending` et
+      l'orchestration d'`initiate_payment` déplacés de `escrow/views.py` (496 → 309 lignes)
+      vers `escrow/services/collect.py` : `CollectService.start(order, ...)` renvoie la
+      collecte `pending` ou lève `OrderNotPayable`, `CollectVerificationPending`,
+      `CollectAlreadyInProgress`, `CollectInitializationFailed`, que la vue traduit en
+      400/409/409/502 (messages inchangés). `current_pending_collect(order)` est partagé
+      avec `pending_payment`. Aucun changement de comportement.
+      `DEBUG=False pytest` : 334 passed, dont 12 nouveaux dans
+      `escrow/test_collect_service.py` (service appelé sans vue : course réelle sur la
+      contrainte unique, commande non payable, fournisseur injoignable, désactivé ou en
+      refus, sessions périmées) ; `ruff` et `black` propres ; aucune migration.
+    - Écart au critère « le lot 2 ne modifie aucun test existant » : deux tests de
+      `escrow/tests.py` visaient des chemins internes de la vue
+      (`patch("escrow.views._reserve_collect_slot")`, `assertLogs("escrow.views")`). Seule
+      leur cible passe à `escrow.services.collect` ; aucune assertion modifiée.
+    - [x] Revue `escrow-reviewer` : **APPROUVÉ** (2026-12-08), aucun point bloquant.
+      Remarques mineures appliquées : sous-classe de `CollectError` non mappée ⇒ 502
+      générique au lieu d'un `KeyError` (500) ; 3 branches testées aussi au niveau service.
+      Remarque à reporter dans la PR : 4 messages de log passent du logger `escrow.views` à
+      `escrow.services.collect` (aucun filtre `LOGGING` ne dépend du nom ; vérifier
+      qu'aucune alerte Sentry ne filtre sur `escrow.views`).
+    - R-29 (`initializing: true` tant que `provider_reference` est vide) non traité : c'est
+      un changement de la réponse API, hors d'un lot « sans changement de comportement ».
 - [ ] SPEC-04 — Intégrité et autorisations (P0 lot 1 : retrait de l'update sur `Order`)
   - Décision 1 (destination de livraison, R-05) : **jamais modifiable après création** —
     annuler et recréer la commande (recommandation par défaut de la spec, retenue faute
@@ -615,6 +639,14 @@ ici.
   - [ ] Lot 2 — jobs, chat, marketplace, admin, garde-fou transverse.
 - [ ] SPEC-05 — Authentification et compte (P1)
 - [ ] SPEC-06 — Données personnelles et conformité (P0 lot 1 : CV publics)
+  - Décision 1 (stockage des CV, R-56), tranchée par le développeur (2026-12-08) : **bucket
+    privé compatible S3 + URL signée de 5 min** renvoyée par
+    `GET /job-applications/{id}/cv/` après contrôle d'accès. Fournisseur : **Backblaze B2**
+    (offre gratuite de 10 Go) ; tout compatible S3 reste utilisable par variables
+    d'environnement.
+  - Question ouverte #5 (R-59) : **aucun S3 configuré** en staging ni en prod ; les CV
+    existants, s'il y en a, sont sur le volume `media` du VPS.
+  - Décisions 2, 3, 4 (lots 2 et 3) : à trancher.
 - [ ] SPEC-07 — Ledger et économie (P1)
 - [ ] SPEC-08 — Exploitation et plateforme (P0 lot 1 : sauvegardes, Sentry)
   - Décisions tranchées par le développeur (2026-12-02), pour le lot 1 :
