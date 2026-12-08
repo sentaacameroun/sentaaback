@@ -1,4 +1,11 @@
+import os
+
+from django.conf import settings
+from django.core import signing
+from django.core.exceptions import SuspiciousFileOperation
 from django.db import transaction
+from django.http import FileResponse
+from django.http import Http404
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters
 from rest_framework import permissions
@@ -9,11 +16,14 @@ from rest_framework.response import Response
 from jobs.models import JobApplication
 from jobs.models import JobOffer
 from jobs.models import JobOfferFavorite
+from jobs.permissions import IsApplicantOrApplicationRecruiter
 from jobs.permissions import IsApplicationRecruiter
 from jobs.permissions import IsOwnerRecruiter
 from jobs.permissions import IsVerifiedRecruiter
 from jobs.serializers import JobApplicationSerializer
 from jobs.serializers import JobOfferSerializer
+from jobs.storage import get_private_storage
+from jobs.storage import unsign_private_file_name
 from notifications.tasks import send_push_notification_task
 
 
@@ -73,6 +83,10 @@ class JobApplicationViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
+        # Le CV est contrôlé par la permission objet (candidat ou recruteur de l'offre) :
+        # un tiers authentifié reçoit 403, pas 404 (critère de SPEC-06).
+        if self.action == "cv":
+            return JobApplication.objects.select_related("job")
         # Un talent voit ses candidatures, un recruteur voit les candidatures à SES offres
         user = self.request.user
         if user.is_recruiter:
@@ -82,6 +96,8 @@ class JobApplicationViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ("accept", "reject", "mark_reviewed"):
             return [permissions.IsAuthenticated(), IsApplicationRecruiter()]
+        if self.action == "cv":
+            return [permissions.IsAuthenticated(), IsApplicantOrApplicationRecruiter()]
         return super().get_permissions()
 
     def perform_create(self, serializer):
@@ -123,3 +139,42 @@ class JobApplicationViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="mark_reviewed")
     def mark_reviewed(self, request, pk=None):
         return self._respond(request, pk, "reviewed")
+
+    @action(detail=True, methods=["get"])
+    def cv(self, request, pk=None):
+        """URL de téléchargement du CV, signée et valable PRIVATE_FILE_URL_TTL_SECONDS.
+
+        Renvoie du JSON plutôt qu'une redirection : le client ne doit pas renvoyer son en-tête
+        `Authorization` au bucket (S3 refuse une requête signée deux fois).
+        """
+        application = self.get_object()
+        if not application.cv_file:
+            raise Http404("Aucun CV joint à cette candidature.")
+        response = Response(
+            {
+                "url": request.build_absolute_uri(application.cv_file.url),
+                "expires_in": settings.PRIVATE_FILE_URL_TTL_SECONDS,
+            }
+        )
+        response["Cache-Control"] = "private, no-store"
+        return response
+
+
+def private_file(request, token):
+    """Sert un fichier du stockage privé local (dev, tests) sur présentation d'un jeton signé.
+
+    Le jeton, émis par `PrivateFileSystemStorage.url()` après le contrôle d'accès de l'action
+    `cv`, porte le nom du fichier et expire comme une URL signée S3. Jeton invalide, expiré
+    ou fichier absent : 404, sans distinguer les cas.
+    """
+    try:
+        name = unsign_private_file_name(token)
+    except signing.BadSignature:
+        raise Http404
+    try:
+        handle = get_private_storage().open(name, "rb")
+    except (FileNotFoundError, SuspiciousFileOperation):
+        raise Http404
+    response = FileResponse(handle, as_attachment=True, filename=os.path.basename(name))
+    response["Cache-Control"] = "private, no-store"
+    return response

@@ -428,9 +428,9 @@ questions seul — elles doivent être posées explicitement au développeur.
 4. **Litiges/remboursements** (`disputed`/`refunded`) : besoin réel à
    implémenter, ou statuts à retirer du modèle ? — reste ouvert, bloque toute
    PR future sur ce sujet tant que non tranché.
-5. **Stockage des CV en production** : S3 est-il réellement configuré avec
-   des URLs signées ? — reste ouvert, à vérifier en dehors du code (config
-   d'environnement réelle).
+5. ~~**Stockage des CV en production**~~ — **tranché (SPEC-06 lot 1, 2026-12-08)** :
+   aucun S3 n'était configuré ; les CV passent sur un bucket privé Cloudflare R2 avec URL
+   signée de 5 min.
 
 ## Dette mineure non planifiée (audit MINEUR restants)
 À rescoper en PR7 "fiabilité" si jugé utile, ou traiter au fil de l'eau :
@@ -641,12 +641,79 @@ ici.
 - [ ] SPEC-06 — Données personnelles et conformité (P0 lot 1 : CV publics)
   - Décision 1 (stockage des CV, R-56), tranchée par le développeur (2026-12-08) : **bucket
     privé compatible S3 + URL signée de 5 min** renvoyée par
-    `GET /job-applications/{id}/cv/` après contrôle d'accès. Fournisseur : **Backblaze B2**
-    (offre gratuite de 10 Go) ; tout compatible S3 reste utilisable par variables
+    `GET /job-applications/{id}/cv/` après contrôle d'accès. Fournisseur : **Cloudflare
+    R2** (corrigé par le développeur le 2026-12-08, B2 initialement noté par erreur : R2 est
+    déjà en place pour les sauvegardes de SPEC-08). Même compte R2, mais **bucket dédié aux
+    CV et jeton propre** limité à ce bucket : le jeton du conteneur `web` ne doit pas pouvoir
+    supprimer les sauvegardes. Tout compatible S3 reste utilisable par variables
     d'environnement.
   - Question ouverte #5 (R-59) : **aucun S3 configuré** en staging ni en prod ; les CV
     existants, s'il y en a, sont sur le volume `media` du VPS.
   - Décisions 2, 3, 4 (lots 2 et 3) : à trancher.
+  - [ ] Lot 1 — R-56, R-59 (branche `feat/spec-06-lot1-private-cv`).
+    - [x] Code (2026-12-08). `DEBUG=False pytest` : 357 passed, dont 23 nouveaux dans
+      `jobs/test_spec06_private_cv.py` (20 échouent sans le correctif, les 3 autres sont des
+      non-régressions) ; `ruff` et `black` propres ; `makemigrations --check` sans
+      changement.
+      - Stockage `STORAGES["private"]` : bucket S3 privé (`PRIVATE_STORAGE_*`), URL
+        présignée de `PRIVATE_FILE_URL_TTL_SECONDS` (300 s). Sans bucket (dev, tests) :
+        `jobs.storage.PrivateFileSystemStorage`, dossier `private_media/` hors de
+        `MEDIA_ROOT`, servi par `/api/private-files/<jeton>/` (jeton signé, même durée).
+        Contrat d'API identique dans les deux cas.
+      - `JobApplication.cv_file` sur ce stockage (migration `0005`, état seulement, aucun
+        changement de schéma).
+      - API : `cv_file` en écriture seule, remplacé dans la représentation par `has_cv`.
+        `GET /api/job-applications/{id}/cv/` (candidat ou recruteur de l'offre, sinon 403 ;
+        anonyme 401 ; sans CV 404) renvoie `{"url", "expires_in"}` en `no-store`. Du JSON
+        plutôt qu'une redirection : le client ne doit pas renvoyer son `Authorization` au
+        bucket. **Changement de contrat pour le frontend** : il ne doit plus lire
+        `cv_file`, mais appeler cet endpoint puis ouvrir `url` sans en-tête d'auth.
+      - Check `jobs.E001` : hors `DEBUG`, `migrate` échoue au démarrage sans bucket privé
+        (le dossier local n'est sur aucun volume ni dans les sauvegardes).
+      - nginx prod et staging : `location ^~ /media/cvs/ { return 404; }`. Vérifié sur un
+        conteneur nginx : 404 sur `/media/cvs/…` (y compris encodé `%63vs` et par `../`),
+        200 sur le reste de `/media/`.
+      - `manage.py migrate_cvs_to_private_storage` (`--dry-run`, `--delete-source`,
+        `--purge-orphans`) : copie idempotente du volume vers le bucket, suppression de
+        l'original seulement si la copie a la même taille.
+      - Vérifié contre un serveur compatible S3 local (`rclone serve s3`) : upload dans le
+        bucket, URL présignée 200, URL non signée refusée, signature altérée 403, pas
+        d'écrasement d'un CV de même nom.
+    - Fichiers hors de la liste de la spec (signalés) : `jobs/storage.py`,
+      `jobs/checks.py`, `jobs/apps.py`, `jobs/permissions.py`, `jobs/urls.py`,
+      `conftest.py` (stockage privé isolé dans un tmp par test, jamais le vrai bucket même
+      si le `.env` local le renseigne), `.env.example`, `.gitignore` (`private_media/`).
+    - [ ] Avant le merge, dans le `.env` de **staging et prod** (sinon `jobs.E001` bloque
+      `migrate` et le conteneur `web` ne démarre pas) :
+      - Bucket R2 **dédié aux CV** (un par environnement, ex. `sentaa-cvs` et
+        `sentaa-cvs-staging`), distinct de celui des sauvegardes, sans accès public ni
+        domaine personnalisé ; jeton API « Object Read & Write » limité à ce bucket.
+        `PRIVATE_STORAGE_ENDPOINT_URL=https://<account-id>.r2.cloudflarestorage.com`,
+        `PRIVATE_STORAGE_REGION_NAME=auto` (défaut). Renseigner `PRIVATE_STORAGE_BUCKET_NAME`, `PRIVATE_STORAGE_ENDPOINT_URL`,
+        `PRIVATE_STORAGE_REGION_NAME`, `PRIVATE_STORAGE_ACCESS_KEY_ID`,
+        `PRIVATE_STORAGE_SECRET_ACCESS_KEY`.
+      - Frontend mis à jour (lecture du CV via `/cv/`), sinon le bouton « Voir le CV »
+        casse.
+    - [ ] Après le déploiement : `docker compose exec web python manage.py
+      migrate_cvs_to_private_storage --dry-run`, puis sans option, puis
+      `--delete-source --purge-orphans` ; vérifier `curl -I
+      https://api.sentaa.net/media/cvs/<un-ancien-cv>` ⇒ 404 (critère 1) et télécharger un
+      CV depuis l'app avec un compte recruteur (critère 2).
+  - Relevé pendant le lot 1, hors scope :
+    - Les CV sur R2 ne sont plus dans l'archive `media` de `pgbackup` (SPEC-08) : leur
+      durabilité repose sur R2 seul. Une copie vers le bucket de sauvegarde
+      (`rclone sync`) est possible si on veut aussi les protéger d'une suppression
+      accidentelle — à décider avec les durées de conservation (décision 2).
+    - Remplacer ou supprimer une candidature (ou supprimer l'offre, en cascade) laisse le
+      CV dans le bucket : aucun nettoyage du fichier. À traiter avec l'anonymisation
+      (lot 2) et la purge selon les durées de conservation (décision 2).
+    - `JobApplicationViewSet` expose `update`/`destroy` sans permission objet explicite
+      (protégé seulement par `get_queryset`) : un recruteur peut modifier le `message`
+      d'une candidature à ses offres. Règle #4 — à rattacher à SPEC-04 lot 2.
+    - `JobApplication` n'a pas d'`ordering` : la liste paginée lève
+      `UnorderedObjectListWarning` (SPEC-09).
+    - Le `.env` local du développeur a `PAYMENT_PROVIDER=kpay` sans `KPAY_ENABLED` : toute
+      commande `manage.py` échoue sur `escrow.E001` (attendu depuis SPEC-03 lot 1).
 - [ ] SPEC-07 — Ledger et économie (P1)
 - [ ] SPEC-08 — Exploitation et plateforme (P0 lot 1 : sauvegardes, Sentry)
   - Décisions tranchées par le développeur (2026-12-02), pour le lot 1 :

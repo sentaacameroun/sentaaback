@@ -155,6 +155,8 @@ static_files/
 
 uploads/
 media/
+# Repli local du stockage privé des CV (dev), voir jobs/storage.py.
+private_media/
 .idea/
 
 poetry.lock

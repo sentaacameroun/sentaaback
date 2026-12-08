@@ -368,6 +368,15 @@ AWS_S3_ENDPOINT_URL = os.getenv(
 AWS_DEFAULT_ACL = None
 AWS_S3_FILE_OVERWRITE = False
 
+# Stockage PRIVÉ des données personnelles (CV, SPEC-06 lot 1, R-56) : bucket privé
+# compatible S3 (Cloudflare R2, décision 1 de SPEC-06), jamais servi par nginx. L'API ne
+# renvoie qu'une URL signée qui expire après PRIVATE_FILE_URL_TTL_SECONDS. Sans bucket
+# (dev, tests), repli sur un dossier local hors de MEDIA_ROOT, servi par une vue Django à
+# jeton signé (jobs/storage.py) ; hors DEBUG, le check jobs.E001 exige le bucket.
+PRIVATE_FILE_URL_TTL_SECONDS = int(os.getenv("PRIVATE_FILE_URL_TTL_SECONDS", "300"))
+PRIVATE_MEDIA_ROOT = os.path.join(BASE_DIR, "private_media")
+PRIVATE_STORAGE_BUCKET_NAME = os.getenv("PRIVATE_STORAGE_BUCKET_NAME", "")
+
 # Variante "Compressed" (gzip/brotli, sans hash de contenu) : la variante "Manifest" échoue
 # au collectstatic dès qu'un asset tiers référence un .map absent de son package.
 STORAGES = {
@@ -379,13 +388,33 @@ STORAGES = {
         if AWS_STORAGE_BUCKET_NAME
         else {"BACKEND": "django.core.files.storage.FileSystemStorage"}
     ),
+    "private": (
+        {
+            "BACKEND": "storages.backends.s3boto3.S3Boto3Storage",
+            "OPTIONS": {
+                "bucket_name": PRIVATE_STORAGE_BUCKET_NAME,
+                "endpoint_url": os.getenv("PRIVATE_STORAGE_ENDPOINT_URL") or None,
+                "region_name": os.getenv("PRIVATE_STORAGE_REGION_NAME") or "auto",
+                "access_key": os.getenv("PRIVATE_STORAGE_ACCESS_KEY_ID", ""),
+                "secret_key": os.getenv("PRIVATE_STORAGE_SECRET_ACCESS_KEY", ""),
+                "signature_version": "s3v4",
+                "default_acl": None,
+                "querystring_auth": True,
+                "querystring_expire": PRIVATE_FILE_URL_TTL_SECONDS,
+                "file_overwrite": False,
+                "custom_domain": None,
+            },
+        }
+        if PRIVATE_STORAGE_BUCKET_NAME
+        else {"BACKEND": "jobs.storage.PrivateFileSystemStorage"}
+    ),
 }
 
 # Cloudinary : stockage des IMAGES uniquement (logos entreprise, icônes catégorie, photos
 # d'annonces, pièce d'identité coursier — voir les champs `CloudinaryField` dans
 # users/marketplace/companies/models.py et la validation/URLs partagées dans common/images/).
-# Les autres fichiers (CV en PDF, jobs.JobApplication.cv_file) restent sur le stockage
-# ci-dessus (S3/local) : ce n'est pas de l'image, ça n'a pas sa place sur le plan gratuit
+# Les CV en PDF (jobs.JobApplication.cv_file) vont sur le stockage "private" ci-dessus :
+# ce ne sont pas des images, ils n'ont pas leur place sur le plan gratuit
 # Cloudinary dont le quota (25 crédits/mois) est déjà dimensionné pour les seules images.
 # "cloudinary" dans INSTALLED_APPS ci-dessus est nécessaire pour que le SDK lise ce dict.
 CLOUDINARY = {
