@@ -420,6 +420,8 @@ questions seul — elles doivent être posées explicitement au développeur.
 1. ~~Paiement multi-fournisseurs~~ — tranché en PR 4 (code mort supprimé), **rouvert et
    implémenté en PR 7** (KPay intégrateur principal, NotchPay secondaire, sélection via
    `PAYMENT_PROVIDER`) suite à un problème de fiabilité des webhooks NotchPay en prod.
+   **2026-12-04 : KPay désactivé** (tarifs trop élevés), code conservé, NotchPay redevient
+   le fournisseur actif par défaut — voir SPEC-03 ci-dessous.
 2. ~~Clôture de commande~~ — **tranché en PR 3** (deux endpoints, un seul
    chemin de libération des fonds).
 3. ~~`shipping_fee`~~ — **tranché en PR 1** (calcul serveur).
@@ -496,6 +498,100 @@ ici.
 - [ ] SPEC-01 — Cycle de vie de la commande et sorties d'escrow (P0, décisions produit requises)
 - [ ] SPEC-02 — Reversements fiables (P0)
 - [ ] SPEC-03 — Encaissement et webhooks (P0)
+  - Décisions tranchées par le développeur (2026-12-04) :
+    - Décision 1 (écart de montant, R-27) : montant **supérieur** ⇒ commande créditée,
+      erreur loggée (Sentry) pour rembourser l'excédent à la main ; montant **inférieur**,
+      autre devise ou montant absent de la réponse fournisseur ⇒ collecte `failed`, pas de
+      crédit, erreur loggée pour remboursement manuel. Contrôle actif par défaut
+      (`COLLECT_AMOUNT_CHECK=enforce`), `log` disponible sans redéploiement.
+    - Décision 2 (arrondi XAF, R-28) : `service_fee` et `shipping_fee` arrondis à l'**entier
+      supérieur**.
+    - Décision 3 (rodage du contrôle de montant) : la spec recommandait une semaine en mode
+      « log seulement ». Le développeur a choisi le **blocage dès le départ**
+      (`COLLECT_AMOUNT_CHECK=enforce`), la prod n'étant pas lancée. Contrepartie : un mauvais
+      nom de champ refuserait tous les paiements, et l'acheteur pourrait repayer. À
+      vérifier sur staging par un vrai paiement sandbox NotchPay **avant l'ouverture**
+      (commande `paid_escrow`, aucune ligne `raw_response__has_key="amount_mismatch"`).
+  - [ ] Lot 1 — R-23 à R-28 (branche `feat/spec-03-lot1-collect`).
+    - [x] Code (2026-12-04). `pytest` en `DEBUG=False` (comme la CI) : 316 passed, dont 36
+      nouveaux dans `escrow/test_spec03_collect.py` (34 échouent sans le correctif, les 2
+      autres sont des non-régressions) ; `ruff` et `black` propres ; aucune migration.
+      - R-23 : fournisseur injoignable pendant la revérification d'une collecte périmée ⇒
+        ligne laissée `pending`, `initiate_payment` répond 409 sans ouvrir de 2e session ; la
+        réconciliation tranche.
+      - R-24 : webhook refusé (401) si son secret est vide hors DEBUG ; checks Django
+        `escrow.E001` (fournisseur actif inconnu ou désactivé) et `escrow.E002` (secret
+        webhook du fournisseur actif vide hors DEBUG), joués par `migrate` au démarrage.
+      - R-26 : la `Delivery` est créée dans la transaction du crédit, le dispatch passe
+        après commit par la tâche `logistics.tasks.notify_nearby_couriers_task` (5
+        relances). Push et dispatch en `on_commit(robust=True)` : un broker en panne ne fait
+        plus échouer le webhook.
+      - R-27 : `ProviderResult.amount`/`currency` ; contrôle dans
+        `apply_verified_collect_result` (webhook et réconciliation). Champs NotchPay
+        vérifiés dans sa doc (`transaction.amount`, `transaction.currency`).
+      - R-28 : `to_xaf_units` refuse les centimes au lieu de tronquer ; frais arrondis ;
+        commande refusée (400) si le prix ou l'offre acceptée a des centimes.
+      - R-25 : `location = /api/kpay-webhook/` dans `nginx/nginx.conf`. Filtrage par IP non
+        fait : KPay ne publie pas ses adresses (doc en maintenance).
+      - R-29 non traité (suivi, hors lot 1).
+    - **KPay désactivé** (demande directe du développeur, hors spec) : `KPAY_ENABLED`
+      (défaut `false`), `PAYMENT_PROVIDER` par défaut `notchpay`. Désactivé, KPay n'ouvre
+      plus aucune collecte ni reversement et son webhook répond 404 ; les transactions déjà
+      ouvertes chez lui convergent toujours par la réconciliation. Pour le rallumer :
+      `KPAY_ENABLED=true`, puis `PAYMENT_PROVIDER=kpay`. ⚠️ Avant de le rallumer, vérifier
+      les noms des champs montant/devise de `GET /api/v1/payments/{id}` (supposés
+      `amount`/`currency`, non vérifiés) et passer `COLLECT_AMOUNT_CHECK=log` une semaine.
+    - Fichiers hors de la liste de la spec (signalés) : `escrow/serializers.py` (arrondi à
+      la création, exigé par R-28), `logistics/tasks.py` (nouvelle tâche de dispatch, R-26),
+      `.env.example`, `escrow/tests.py` (tests existants alignés : webhooks signés, montants
+      dans les mocks `verify_payment`, KPay activé explicitement, frais arrondis).
+    - Revue `escrow-reviewer`, 1re passe : un point bloquant (B1, défaut `enforce`), tranché
+      par la décision 3 ci-dessus. Corrigé à sa demande :
+      - montants `NaN`/`Infinity` du fournisseur traités comme absents (sinon la
+        réconciliation plantait en boucle) ;
+      - écart consigné dans `raw_response["amount_mismatch"]` (`kind` = `short`, `excess`,
+        `currency` ou `missing`), pour retrouver les paiements à rembourser par requête ;
+      - log de réconciliation non trompeur sur un refus de montant ;
+      - reversement vendeur/coursier sans fournisseur actif disponible : ligne `failed`
+        reprise par la réconciliation, au lieu d'une exception après clôture de la commande.
+      5 tests ajoutés (41 dans `escrow/test_spec03_collect.py`) ; `DEBUG=False pytest` :
+      321 passed.
+    - [x] Revue `escrow-reviewer`, 2e passe : **APPROUVÉ** (2026-12-04), aucun point
+      bloquant ; ses deux remarques mineures sont appliquées (`kind` distinct pour devise et
+      montant absent, assert `external_ref` sur le test coursier). `DEBUG=False pytest` :
+      321 passed.
+    - [ ] Avant le merge, dans le `.env` de **staging et prod** :
+      - `PAYMENT_PROVIDER=notchpay` (ou supprimer la ligne) et `NOTCHPAY_WEBHOOK_HASH`
+        renseigné. Sinon `migrate` échoue au démarrage (`escrow.E001`/`E002`) et le
+        conteneur `web` ne démarre pas.
+      - Garder `KPAY_API_KEY`/`KPAY_SECRET_KEY` tant que
+        `PaymentTransaction.objects.filter(provider="kpay", status="pending")` n'est pas vide :
+        le webhook KPay répond 404, la réconciliation est leur seule voie de sortie.
+      - Chercher les commandes ou collectes ouvertes avec des centimes (`total_amount`,
+        `item_price - service_fee`, `shipping_fee`) : une collecte tronquée sera refusée
+        (montant inférieur), un reversement avec centimes échouera jusqu'à intervention.
+  - Relevé pendant le lot 1, hors scope :
+    - `back_sentaa/test_operations.py::test_probes_are_not_redirected_to_https` échoue avec
+      un `.env` local en `DEBUG=True` (`SECURE_REDIRECT_EXEMPT` n'est défini que si
+      `DEBUG=False` au chargement des settings) ; vert en CI. **Corrigé (2026-12-08)** :
+      `SECURE_REDIRECT_EXEMPT` sorti du bloc `if not DEBUG` (sans effet tant que
+      `SECURE_SSL_REDIRECT` est faux). `pytest` en `DEBUG=True` : 322 passed.
+    - `marketplace` accepte des prix avec centimes (`Listing.price`,
+      `Offer.proposed_price`) : la commande les refuse désormais, mais la saisie devrait
+      être bloquée dès l'annonce (SPEC-04 lot 2 ou SPEC-09).
+    - Une collecte dont le fournisseur reste durablement injoignable (ex. clés KPay
+      révoquées) bloque l'acheteur en 409 sur cette commande, sans outil d'exploitation pour
+      la débloquer (seul le shell) — à prévoir avec l'action « relancer » de l'admin.
+    - Un paiement refusé pour montant insuffisant libère le slot : l'acheteur peut repayer,
+      le premier encaissement est à rembourser à la main (mécanisme : SPEC-02).
+    - `apply_verified_collect_result` écrit `paid_escrow` sans vérifier
+      `order.status == "pending"` ; non exploitable aujourd'hui grâce à la contrainte d'une
+      seule collecte `pending` par commande (SPEC-01).
+    - Une commande encaissée via KPay sera reversée via NotchPay (fournisseur actif) :
+      prévoir la trésorerie NotchPay en conséquence.
+    - La suite de tests semble envoyer des événements à un vrai DSN Sentry quand le `.env`
+      local en définit un (« Sentry is attempting to send 1 pending events ») : neutraliser
+      `SENTRY_DSN` dans `conftest.py` (SPEC-08).
 - [ ] SPEC-04 — Intégrité et autorisations (P0 lot 1 : retrait de l'update sur `Order`)
   - Décision 1 (destination de livraison, R-05) : **jamais modifiable après création** —
     annuler et recréer la commande (recommandation par défaut de la spec, retenue faute

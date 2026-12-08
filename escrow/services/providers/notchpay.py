@@ -2,12 +2,14 @@ import requests
 from django.conf import settings
 
 from .base import FLOW_REDIRECT
+from .base import parse_provider_amount
 from .base import PaymentProviderClient
 from .base import PaymentProviderError
 from .base import ProviderResult
 from .base import STATUS_FAILED
 from .base import STATUS_PENDING
 from .base import STATUS_SUCCESSFUL
+from .base import to_xaf_units
 
 _SUCCESS_STATUSES = {"complete", "completed", "successful", "success"}
 _FAILURE_STATUSES = {"failed", "canceled", "cancelled", "rejected", "error"}
@@ -70,7 +72,7 @@ class NotchPayClient(PaymentProviderClient):
         # pas fournir de téléphone ; on omet alors `customer` plutôt que d'envoyer une valeur
         # nulle non vérifiée côté NotchPay.
         payload = {
-            "amount": int(amount),
+            "amount": to_xaf_units(amount),
             "currency": currency,
             "reference": reference,
             "description": description,
@@ -94,10 +96,15 @@ class NotchPayClient(PaymentProviderClient):
             "GET", f"/payments/{provider_reference}", self.private_key
         )
         transaction = result.get("transaction") or {}
+        # `transaction.amount` (nombre, unité entière de la devise) et
+        # `transaction.currency` : noms vérifiés dans la doc « Retrieve a Payment »
+        # (developer.notchpay.co/api-reference/payments, décembre 2026).
         return ProviderResult(
             provider_reference=transaction.get("reference", provider_reference),
             status=self._normalize_status(transaction.get("status")),
             raw=result,
+            amount=parse_provider_amount(transaction.get("amount")),
+            currency=transaction.get("currency"),
         )
 
     def initialize_transfer(
@@ -111,7 +118,7 @@ class NotchPayClient(PaymentProviderClient):
         description="",
     ):
         payload = {
-            "amount": int(amount),
+            "amount": to_xaf_units(amount),
             "currency": currency,
             "description": description,
             "recipient": {

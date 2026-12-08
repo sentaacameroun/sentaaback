@@ -26,6 +26,7 @@ from escrow.services.collect import apply_verified_collect_result
 from escrow.services.order_lifecycle import OrderLifecycleError
 from escrow.services.order_lifecycle import OrderLifecycleService
 from escrow.services.providers import get_payment_client
+from escrow.services.providers import is_provider_enabled
 from escrow.services.providers import KPayClient
 from escrow.services.providers import NotchPayClient
 from escrow.services.providers import PaymentProviderError
@@ -97,29 +98,37 @@ def _resolve_stale_pending(pending):
     `txn.status != "pending"` de `_CollectWebhookView._process`), et l'argent capté par le
     fournisseur ne serait jamais crédité à l'escrow.
 
-    Renvoie `pending` à jour. Statut résultant à interpréter par l'appelant :
+    Renvoie `pending` à jour, ou `None` si le fournisseur est injoignable. Statut résultant à
+    interpréter par l'appelant :
     - `successful` : la commande vient d'être créditée (l'appelant doit le refléter) ;
     - `pending` : toujours en cours côté fournisseur malgré le délai local, réutilisable ;
-    - `failed` : confirmé (ou non vérifiable), le slot est libre pour une nouvelle tentative.
+    - `failed` : confirmé par le fournisseur (ou aucun appel n'a jamais abouti chez lui), le
+      slot est libre pour une nouvelle tentative.
+    - `None` : vérification impossible. La ligne reste `pending` (SPEC-03, R-23) : la clôturer
+      sans confirmation ferait ignorer le webhook tardif d'un paiement en réalité réussi, et
+      l'acheteur paierait deux fois. La réconciliation (`reconcile_pending_collects`)
+      tranchera avec une vraie réponse fournisseur.
     """
     if not pending.provider_reference:
+        # Aucune référence fournisseur : l'initialisation n'a jamais abouti chez lui, il n'y
+        # a aucun paiement à attendre.
         pending.status = "failed"
         pending.save(update_fields=["status"])
         return pending
 
-    client = get_payment_client(pending.provider or None)
     try:
+        # Dans le `try` : une ligne ancienne sans `provider` retombe sur le fournisseur
+        # actif, qui peut être indisponible — même traitement qu'un fournisseur injoignable.
+        client = get_payment_client(pending.provider or None)
         verified = client.verify_payment(pending.provider_reference)
     except PaymentProviderError:
         logger.warning(
-            "Impossible de revérifier la collecte %s (order %s) avant de la clôturer ; "
-            "clôturée en failed sans confirmation fournisseur",
+            "Impossible de revérifier la collecte %s (order %s) ; laissée pending jusqu'à "
+            "une réponse du fournisseur",
             pending.id,
             pending.order_id,
         )
-        pending.status = "failed"
-        pending.save(update_fields=["status"])
-        return pending
+        return None
 
     with transaction.atomic():
         locked = PaymentTransaction.objects.select_for_update().get(pk=pending.pk)
@@ -200,6 +209,14 @@ class OrderViewSet(
             # qu'un paiement réellement abandonné — `_resolve_stale_pending` revérifie
             # toujours auprès du fournisseur avant de trancher (voir sa docstring).
             resolved = _resolve_stale_pending(pending)
+            if resolved is None:
+                return Response(
+                    {
+                        "error": "Paiement précédent en cours de vérification auprès du "
+                        "fournisseur, réessayez dans quelques minutes"
+                    },
+                    status=409,
+                )
             if resolved.status == "successful":
                 return Response(
                     {"error": "Cette commande n'est pas en attente de paiement"},
@@ -207,7 +224,7 @@ class OrderViewSet(
                 )
             if resolved.status == "pending":
                 return Response(_payment_response_payload(resolved), status=202)
-            # "failed" : confirmé (ou non vérifiable) — le slot est libre, on continue.
+            # "failed" : confirmé par le fournisseur — le slot est libre, on continue.
 
         # Suffixe aléatoire (pas un timestamp à la seconde près) : deux appels à
         # initiate_payment pour la même commande dans la même seconde — précisément le
@@ -231,7 +248,20 @@ class OrderViewSet(
                 status=409,
             )
 
-        client = get_payment_client()
+        try:
+            client = get_payment_client()
+        except PaymentProviderError:
+            # Fournisseur actif désactivé (configuration refusée au démarrage par
+            # `escrow.E001`, défense en profondeur ici) : libérer le slot réservé.
+            logger.exception(
+                "Aucun fournisseur de paiement actif pour order %s", order.id
+            )
+            txn.status = "failed"
+            txn.raw_response = {"error": "payment_provider_unavailable"}
+            txn.save(update_fields=["status", "raw_response"])
+            return Response(
+                {"error": "Impossible d'initier le paiement, réessayez"}, status=502
+            )
         try:
             result = client.initialize_payment(
                 amount=order.total_amount,
@@ -322,6 +352,23 @@ class OrderViewSet(
         return Response({"status": "Fonds libérés au vendeur"})
 
 
+def _webhook_signature_ok(request, *, secret, header):
+    """
+    HMAC-SHA256 du corps brut, comparé à l'en-tête `header` (NotchPay et KPay).
+
+    Secret vide : refus hors DEBUG (SPEC-03, R-24). Avant, un secret manquant en prod
+    désactivait la vérification en silence (fail-open) ; le check `escrow.E002` bloque
+    désormais aussi le démarrage dans ce cas. En DEBUG seulement, vide = pas de vérification.
+    """
+    if not secret:
+        return bool(settings.DEBUG)
+    received = request.headers.get(header, "")
+    if not received:
+        return False
+    expected = hmac.new(secret.encode(), request.body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(received, expected)
+
+
 class _CollectWebhookView(APIView):
 
     permission_classes = [AllowAny]
@@ -399,14 +446,11 @@ class MobileMoneyWebhookView(_CollectWebhookView):
 
     @staticmethod
     def _signature_ok(request):
-        secret = getattr(settings, "NOTCHPAY_WEBHOOK_HASH", "")
-        if not secret:
-            return True
-        received = request.headers.get("x-notch-signature", "")
-        if not received:
-            return False
-        expected = hmac.new(secret.encode(), request.body, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(received, expected)
+        return _webhook_signature_ok(
+            request,
+            secret=getattr(settings, "NOTCHPAY_WEBHOOK_HASH", ""),
+            header="x-notch-signature",
+        )
 
     def post(self, request):
         if not self._signature_ok(request):
@@ -422,19 +466,21 @@ class MobileMoneyWebhookView(_CollectWebhookView):
 
 
 class KPayWebhookView(_CollectWebhookView):
+    """Webhook KPay — `/kpay-webhook/`. Répond 404 tant que KPay est désactivé
+    (`settings.KPAY_ENABLED`) : les collectes KPay encore ouvertes convergent alors par la
+    réconciliation Celery, qui interroge KPay directement."""
 
     @staticmethod
     def _signature_ok(request):
-        secret = getattr(settings, "KPAY_WEBHOOK_SECRET", "")
-        if not secret:
-            return True
-        received = request.headers.get("x-kpay-signature", "")
-        if not received:
-            return False
-        expected = hmac.new(secret.encode(), request.body, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(received, expected)
+        return _webhook_signature_ok(
+            request,
+            secret=getattr(settings, "KPAY_WEBHOOK_SECRET", ""),
+            header="x-kpay-signature",
+        )
 
     def post(self, request):
+        if not is_provider_enabled(KPayClient.name):
+            return Response(status=404)
         if not self._signature_ok(request):
             logger.warning("Webhook KPay rejeté : signature absente ou invalide")
             return Response(status=401)
