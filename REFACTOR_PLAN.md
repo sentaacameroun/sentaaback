@@ -552,10 +552,22 @@ ici.
         déclenchement cron, échec sur mot de passe faux (pas de fichier partiel), test de
         restauration complet en 12 s, échec sur clé age erronée et sur sauvegarde trop
         ancienne.
-    - [ ] Mise en service (développeur) : bucket R2 + 2 jetons, clés age, projet Sentry et
-      ses 2 alertes, moniteurs Better Stack (`/healthz` + heartbeat), variables dans le
-      `.env` de prod **avant** le merge sur `main`.
-    - [ ] Critères d'acceptation sur l'infra réelle : test de restauration chronométré
-      depuis R2, exception de vue et de tâche visibles dans Sentry, worker arrêté ⇒ alerte
-      Better Stack en moins de 10 min.
+    - [ ] Mise en service (développeur), variables dans le `.env` de prod **avant** le merge
+      sur `main`.
+      - [x] Bucket R2 `sentaaa-bucket` + 2 jetons, vérifiés par
+        `scripts/check-backup-token.sh` (écriture/suppression et lecture seule).
+      - [x] Clés age et projet Sentry `sentaa-backend`.
+      - [x] 2 alertes Sentry et moniteur Better Stack sur `/healthz`, testés (2026-12-04,
+        développeur).
+      - [ ] Prod (pas encore lancée) : `.env` (`SENTRY_DSN`, `BACKUP_*`) et heartbeat de
+        sauvegarde.
+    - [ ] Critères d'acceptation sur l'infra réelle.
+      - [x] Test de restauration chronométré depuis R2, sur les données de **staging**
+        (2026-12-04) : sauvegarde `20261204T122313Z` restaurée en 26 s (RTO visé : 60 min),
+        75 migrations, tables principales et archive médias lisibles. Sauvegarde lancée à la
+        main (`pgbackup` n'est planifié qu'en prod).
+      - [ ] Exception de vue et de tâche visibles dans Sentry.
+      - [x] Worker arrêté ⇒ alerte Better Stack en moins de 10 min (staging, 2026-12-04,
+        développeur).
+      - [ ] Prod : première sauvegarde planifiée et test de restauration.
 - [ ] SPEC-09 — Performance, produit, qualité (P1/P2)
