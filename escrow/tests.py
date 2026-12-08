@@ -512,7 +512,7 @@ class EscrowTests(APITestCase):
         )
         order = self._create_order()
 
-        with self.assertLogs("escrow.views", level="WARNING") as logs:
+        with self.assertLogs("escrow.services.collect", level="WARNING") as logs:
             response = self.client.post(
                 f"/api/orders/{order.id}/initiate_payment/",
                 {"phone_number": "+237611000000", "channel": "mtn"},
@@ -722,7 +722,7 @@ class EscrowTests(APITestCase):
             PaymentTransaction.objects.filter(order=order, status="pending").first()
         )
 
-    @patch("escrow.views._reserve_collect_slot", return_value=None)
+    @patch("escrow.services.collect._reserve_collect_slot", return_value=None)
     def test_initiate_payment_returns_409_when_slot_reservation_loses_race(
         self, mock_reserve
     ):
