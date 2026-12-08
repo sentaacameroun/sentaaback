@@ -54,8 +54,13 @@ def release_escrow_funds(order, idempotency_key=None):
         last_collect.phone_number if last_collect else str(seller.phone_number)
     )
 
-    client = get_payment_client()
+    # La fabrique est dans le `try` (SPEC-03) : si aucun fournisseur actif n'est disponible
+    # (fournisseur désactivé, voir escrow.E001), on suit le même chemin qu'un virement
+    # échoué — ligne `failed` sans clé, reprise par la réconciliation — au lieu de lever
+    # après que la commande a déjà été clôturée.
+    client = None
     try:
+        client = get_payment_client()
         result = client.initialize_transfer(
             amount=payout_amount,
             account_number=str(seller.phone_number),
@@ -92,7 +97,7 @@ def release_escrow_funds(order, idempotency_key=None):
         logger.exception(
             "Échec du reversement vendeur (%s) pour order %s ; réconciliation manuelle "
             "nécessaire",
-            client.name,
+            client.name if client else "aucun fournisseur actif",
             order.id,
         )
         # Ligne d'échec créée SANS idempotency_key : un reversement échoué ne doit pas
@@ -104,7 +109,7 @@ def release_escrow_funds(order, idempotency_key=None):
         PaymentTransaction.objects.create(
             order=order,
             transaction_type="withdraw",
-            provider=client.name,
+            provider=client.name if client else "",
             amount=payout_amount,
             channel=channel,
             phone_number=phone_number,
@@ -161,8 +166,13 @@ def pay_courier_for_delivery(delivery):
         else PaymentTransaction.CHANNELS[0][0]
     )
 
-    client = get_payment_client()
+    # La fabrique est dans le `try` (SPEC-03) : si aucun fournisseur actif n'est disponible
+    # (fournisseur désactivé, voir escrow.E001), on suit le même chemin qu'un virement
+    # échoué — ligne `failed` sans clé, reprise par la réconciliation — au lieu de lever
+    # après que la commande a déjà été clôturée.
+    client = None
     try:
+        client = get_payment_client()
         result = client.initialize_transfer(
             amount=payout_amount,
             account_number=str(courier.phone_number),
@@ -196,7 +206,7 @@ def pay_courier_for_delivery(delivery):
     except PaymentProviderError:
         logger.exception(
             "Échec du reversement livreur (%s) pour delivery %s ; réconciliation nécessaire",
-            client.name,
+            client.name if client else "aucun fournisseur actif",
             delivery.id,
         )
         # Ligne d'échec créée SANS idempotency_key : un payout échoué ne doit pas consommer
@@ -207,7 +217,7 @@ def pay_courier_for_delivery(delivery):
         PaymentTransaction.objects.create(
             order=order,
             transaction_type="courier_payout",
-            provider=client.name,
+            provider=client.name if client else "",
             amount=payout_amount,
             channel=channel,
             phone_number=str(courier.phone_number),

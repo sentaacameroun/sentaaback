@@ -3,6 +3,7 @@ import hmac
 import json
 from datetime import timedelta
 from decimal import Decimal
+from decimal import ROUND_CEILING
 from unittest.mock import Mock
 from unittest.mock import patch
 
@@ -48,8 +49,28 @@ from marketplace.models import Category
 from marketplace.models import Listing
 from users.models import User
 
+# Secrets de signature des webhooks en test. Depuis SPEC-03 (R-24), un secret vide refuse
+# tout webhook hors DEBUG, et Django force DEBUG=False pendant les tests : les tests de
+# webhook signent donc leurs requêtes, comme le ferait le fournisseur.
+NOTCHPAY_TEST_SECRET = "whsec_test"
+KPAY_TEST_SECRET = "kpaysecret"
 
-@override_settings(PAYMENT_PROVIDER="notchpay")
+
+def _signature(body, secret):
+    return hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+
+
+def _notch_signed(body):
+    return {"HTTP_X_NOTCH_SIGNATURE": _signature(body, NOTCHPAY_TEST_SECRET)}
+
+
+def _kpay_signed(body):
+    return {"HTTP_X_KPAY_SIGNATURE": _signature(body, KPAY_TEST_SECRET)}
+
+
+@override_settings(
+    PAYMENT_PROVIDER="notchpay", NOTCHPAY_WEBHOOK_HASH=NOTCHPAY_TEST_SECRET
+)
 class EscrowTests(APITestCase):
     def setUp(self):
         self.buyer = User.objects.create_user(
@@ -115,9 +136,10 @@ class EscrowTests(APITestCase):
             Decimal("4.060000"),
             Decimal("9.710000"),
         )
+        # Arrondi à l'entier XAF supérieur (SPEC-03, R-28).
         expected = (
             SHIPPING_BASE_FEE + SHIPPING_FEE_PER_KM * Decimal(str(distance))
-        ).quantize(Decimal("0.01"))
+        ).quantize(Decimal("1"), rounding=ROUND_CEILING)
 
         self.assertEqual(order.shipping_fee, expected)
         self.assertNotEqual(order.shipping_fee, Decimal("99999.00"))
@@ -385,7 +407,7 @@ class EscrowTests(APITestCase):
         self.assertNotIn("raw", response.data)
 
     @patch("escrow.services.providers.kpay.KPayClient.initialize_payment")
-    @override_settings(PAYMENT_PROVIDER="kpay")
+    @override_settings(PAYMENT_PROVIDER="kpay", KPAY_ENABLED=True)
     def test_initiate_payment_omits_checkout_url_in_ussd_flow(self, mock_init):
         # Mode USSD (push direct, KPay) : pas de page hébergée, donc pas de `checkout_url` —
         # la clé ne doit même pas apparaître dans la réponse plutôt que d'envoyer `None`, et
@@ -427,7 +449,7 @@ class EscrowTests(APITestCase):
         response = self.client.post(f"/api/orders/{order.id}/initiate_payment/", {})
         self.assertEqual(response.status_code, 400)
 
-    @override_settings(PAYMENT_PROVIDER="kpay")
+    @override_settings(PAYMENT_PROVIDER="kpay", KPAY_ENABLED=True)
     @patch("escrow.services.providers.kpay.KPayClient.initialize_payment")
     def test_initiate_payment_gateway_flow_omits_channel_and_phone(self, mock_init):
         # Demande explicite de mode page hébergée (KPay : GATEWAY, Mobile Money + cartes/
@@ -650,6 +672,8 @@ class EscrowTests(APITestCase):
             provider_reference="notch-ref-late",
             status=STATUS_SUCCESSFUL,
             raw={"transaction": {"status": "complete"}},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
         order = self._create_order()
 
@@ -806,13 +830,17 @@ class EscrowTests(APITestCase):
             provider_reference="notch-ref-abc",
             status=STATUS_SUCCESSFUL,
             raw={"transaction": {"status": "complete"}},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
 
         client = APIClient()  # webhook non authentifié
+        body = self._notchpay_webhook_body("ref-abc")
         response = client.post(
             "/api/mobile-money-webhook/",
-            data=self._notchpay_webhook_body("ref-abc"),
+            data=body,
             content_type="application/json",
+            **_notch_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -841,10 +869,12 @@ class EscrowTests(APITestCase):
         )
 
         client = APIClient()
+        body = self._notchpay_webhook_body("ref-pending")
         response = client.post(
             "/api/mobile-money-webhook/",
-            data=self._notchpay_webhook_body("ref-pending"),
+            data=body,
             content_type="application/json",
+            **_notch_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -868,15 +898,23 @@ class EscrowTests(APITestCase):
             provider_reference="notch-ref-dup",
             status=STATUS_SUCCESSFUL,
             raw={"transaction": {"status": "complete"}},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
 
         client = APIClient()
         body = self._notchpay_webhook_body("ref-dup")
         client.post(
-            "/api/mobile-money-webhook/", data=body, content_type="application/json"
+            "/api/mobile-money-webhook/",
+            data=body,
+            content_type="application/json",
+            **_notch_signed(body),
         )
         client.post(
-            "/api/mobile-money-webhook/", data=body, content_type="application/json"
+            "/api/mobile-money-webhook/",
+            data=body,
+            content_type="application/json",
+            **_notch_signed(body),
         )
 
         self.assertEqual(mock_verify.call_count, 1)
@@ -1019,7 +1057,9 @@ class EscrowTests(APITestCase):
             OrderLifecycleService.mark_delivered(pending.id, actor=self.seller)
 
 
-@override_settings(PAYMENT_PROVIDER="notchpay")
+@override_settings(
+    PAYMENT_PROVIDER="notchpay", NOTCHPAY_WEBHOOK_HASH=NOTCHPAY_TEST_SECRET
+)
 class PaymentSafetyTests(APITestCase):
     """PR 5 — réconciliation des reversements, idempotence du payout coursier, signature webhook."""
 
@@ -1423,6 +1463,8 @@ class PaymentSafetyTests(APITestCase):
             provider_reference="notch-ref-stuck",
             status=STATUS_SUCCESSFUL,
             raw={"transaction": {"status": "complete"}},
+            amount=Decimal("1530"),
+            currency="XAF",
         )
 
         resolved = reconcile_pending_collects()
@@ -1601,6 +1643,8 @@ class PaymentSafetyTests(APITestCase):
             provider_reference="notch-ref-sig-ok",
             status=STATUS_SUCCESSFUL,
             raw={"transaction": {"status": "complete"}},
+            amount=Decimal("1530"),
+            currency="XAF",
         )
         body = json.dumps(
             {
@@ -1652,7 +1696,10 @@ class PaymentSafetyTests(APITestCase):
         )
         client = APIClient()
         response = client.post(
-            "/api/mobile-money-webhook/", data=body, content_type="application/json"
+            "/api/mobile-money-webhook/",
+            data=body,
+            content_type="application/json",
+            **_notch_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -1692,7 +1739,10 @@ class PaymentSafetyTests(APITestCase):
         )
         client = APIClient()
         response = client.post(
-            "/api/mobile-money-webhook/", data=body, content_type="application/json"
+            "/api/mobile-money-webhook/",
+            data=body,
+            content_type="application/json",
+            **_notch_signed(body),
         )
 
         self.assertEqual(response.status_code, 400)
@@ -1721,6 +1771,8 @@ class PaymentSafetyTests(APITestCase):
             provider_reference="notch-ref-match",
             status=STATUS_SUCCESSFUL,
             raw={"transaction": {"status": "complete"}},
+            amount=Decimal("1530"),
+            currency="XAF",
         )
         body = json.dumps(
             {
@@ -1733,7 +1785,10 @@ class PaymentSafetyTests(APITestCase):
         )
         client = APIClient()
         response = client.post(
-            "/api/mobile-money-webhook/", data=body, content_type="application/json"
+            "/api/mobile-money-webhook/",
+            data=body,
+            content_type="application/json",
+            **_notch_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -1865,8 +1920,8 @@ class PaymentProviderFactoryTests(TestCase):
     """Architecture multi-provider (escrow/services/providers/) : sélection du fournisseur
     actif via `settings.PAYMENT_PROVIDER`."""
 
-    @override_settings(PAYMENT_PROVIDER="kpay")
-    def test_selects_kpay_by_default_when_configured(self):
+    @override_settings(PAYMENT_PROVIDER="kpay", KPAY_ENABLED=True)
+    def test_selects_kpay_when_enabled_and_configured(self):
         client = get_payment_client()
         self.assertIsInstance(client, KPayClient)
         self.assertEqual(client.name, "kpay")
@@ -1885,7 +1940,7 @@ class PaymentProviderFactoryTests(TestCase):
         client = get_payment_client("kpay")
         self.assertIsInstance(client, KPayClient)
 
-    @override_settings(PAYMENT_PROVIDER="kpay")
+    @override_settings(PAYMENT_PROVIDER="kpay", KPAY_ENABLED=True)
     def test_blank_provider_name_falls_back_to_active_setting(self):
         # Lignes créées avant l'ajout du champ `PaymentTransaction.provider` (blank=True) :
         # une chaîne vide ne doit pas être traitée comme un nom de fournisseur.
@@ -2109,10 +2164,14 @@ class NotchPayClientTests(TestCase):
         self.assertEqual(result.status, STATUS_SUCCESSFUL)
 
 
-@override_settings(PAYMENT_PROVIDER="kpay")
+@override_settings(
+    PAYMENT_PROVIDER="kpay", KPAY_ENABLED=True, KPAY_WEBHOOK_SECRET=KPAY_TEST_SECRET
+)
 class KPayWebhookTests(APITestCase):
-    """Webhook KPay (intégrateur principal) — miroir des tests de signature NotchPay
-    (PaymentSafetyTests), pour le nouvel endpoint `/kpay-webhook/`."""
+    """Webhook KPay — miroir des tests de signature NotchPay (PaymentSafetyTests), pour
+    l'endpoint `/kpay-webhook/`. KPay est désactivé par défaut (décembre 2026) : ces tests
+    l'activent explicitement pour couvrir son comportement le jour où il sera rallumé.
+    """
 
     def setUp(self):
         self.buyer = User.objects.create_user(
@@ -2164,13 +2223,17 @@ class KPayWebhookTests(APITestCase):
             provider_reference="pay_abc123",
             status=STATUS_SUCCESSFUL,
             raw={"status": "COMPLETED"},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
 
         client = APIClient()
+        body = self._body("ref-kpay-1")
         response = client.post(
             "/api/kpay-webhook/",
-            data=self._body("ref-kpay-1"),
+            data=body,
             content_type="application/json",
+            **_kpay_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -2196,12 +2259,24 @@ class KPayWebhookTests(APITestCase):
             provider_reference="pay_dup",
             status=STATUS_SUCCESSFUL,
             raw={"status": "COMPLETED"},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
 
         client = APIClient()
         body = self._body("ref-kpay-dup")
-        client.post("/api/kpay-webhook/", data=body, content_type="application/json")
-        client.post("/api/kpay-webhook/", data=body, content_type="application/json")
+        client.post(
+            "/api/kpay-webhook/",
+            data=body,
+            content_type="application/json",
+            **_kpay_signed(body),
+        )
+        client.post(
+            "/api/kpay-webhook/",
+            data=body,
+            content_type="application/json",
+            **_kpay_signed(body),
+        )
 
         self.assertEqual(mock_verify.call_count, 1)
 
@@ -2223,10 +2298,12 @@ class KPayWebhookTests(APITestCase):
         )
 
         client = APIClient()
+        body = self._body("ref-kpay-payout", event="payout.completed")
         response = client.post(
             "/api/kpay-webhook/",
-            data=self._body("ref-kpay-payout", event="payout.completed"),
+            data=body,
             content_type="application/json",
+            **_kpay_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -2253,10 +2330,12 @@ class KPayWebhookTests(APITestCase):
         )
 
         client = APIClient()
+        body = self._body("ref-cross-provider")
         response = client.post(
             "/api/kpay-webhook/",
-            data=self._body("ref-cross-provider"),
+            data=body,
             content_type="application/json",
+            **_kpay_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -2284,13 +2363,13 @@ class KPayWebhookTests(APITestCase):
         )
 
         client = APIClient()
+        # rejouée depuis un AUTRE paiement, réellement complété chez l'attaquant
+        body = self._body("ref-kpay-replay", payment_id="pay_from_another_real_payment")
         response = client.post(
             "/api/kpay-webhook/",
-            # rejouée depuis un AUTRE paiement, réellement complété chez l'attaquant
-            data=self._body(
-                "ref-kpay-replay", payment_id="pay_from_another_real_payment"
-            ),
+            data=body,
             content_type="application/json",
+            **_kpay_signed(body),
         )
 
         self.assertEqual(response.status_code, 400)
@@ -2316,13 +2395,17 @@ class KPayWebhookTests(APITestCase):
             provider_reference="pay_match",
             status=STATUS_SUCCESSFUL,
             raw={"status": "COMPLETED"},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
 
         client = APIClient()
+        body = self._body("ref-kpay-match", payment_id="pay_match")
         response = client.post(
             "/api/kpay-webhook/",
-            data=self._body("ref-kpay-match", payment_id="pay_match"),
+            data=body,
             content_type="application/json",
+            **_kpay_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -2374,6 +2457,8 @@ class KPayWebhookTests(APITestCase):
             provider_reference="pay_goodsig",
             status=STATUS_SUCCESSFUL,
             raw={"status": "COMPLETED"},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
         body = self._body("ref-kpay-goodsig")
         signature = hmac.new(b"kpaysecret", body.encode(), hashlib.sha256).hexdigest()
@@ -2452,7 +2537,7 @@ class PaymentReconciliationMultiProviderTests(APITestCase):
             created_at=timezone.now() - timedelta(minutes=minutes)
         )
 
-    @override_settings(PAYMENT_PROVIDER="kpay")
+    @override_settings(PAYMENT_PROVIDER="kpay", KPAY_ENABLED=True)
     @patch("escrow.services.providers.kpay.KPayClient.verify_transfer")
     @patch("escrow.services.providers.notchpay.NotchPayClient.verify_transfer")
     def test_reconciliation_queries_each_transaction_own_provider(
@@ -2509,7 +2594,7 @@ class PaymentReconciliationMultiProviderTests(APITestCase):
         self.assertEqual(notchpay_txn.status, "successful")
         self.assertEqual(kpay_txn.status, "successful")
 
-    @override_settings(PAYMENT_PROVIDER="kpay")
+    @override_settings(PAYMENT_PROVIDER="kpay", KPAY_ENABLED=True)
     @patch("escrow.services.providers.kpay.KPayClient.verify_transfer")
     def test_reconciliation_falls_back_to_active_provider_for_blank_legacy_rows(
         self, mock_kpay_verify

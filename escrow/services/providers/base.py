@@ -14,6 +14,8 @@ from abc import ABC
 from abc import abstractmethod
 from dataclasses import dataclass
 from dataclasses import field
+from decimal import Decimal
+from decimal import InvalidOperation
 
 
 class PaymentProviderError(Exception):
@@ -23,6 +25,41 @@ class PaymentProviderError(Exception):
     les appelants puissent choisir de capturer soit l'erreur générique (chemin provider-
     agnostique : views/tasks/payouts), soit l'erreur spécifique (tests).
     """
+
+
+class InvalidAmountError(PaymentProviderError):
+    """Montant non représentable en XAF (sous-unité non nulle). Sous-classe de
+    `PaymentProviderError` pour que les appelants existants le traitent comme un échec
+    d'appel (slot de collecte libéré, reversement en `failed`) plutôt qu'une erreur 500.
+    """
+
+
+def to_xaf_units(amount) -> int:
+    """
+    Seule conversion autorisée d'un montant Senta'a vers l'entier envoyé à un fournisseur
+    (SPEC-03, R-28). Le XAF n'a pas de sous-unité : un montant avec des centimes est refusé,
+    jamais tronqué (`int(Decimal("1030.50"))` envoyait 1030 et faisait perdre 0,50 XAF en
+    silence). Les montants sont arrondis à l'entier dès la création de la commande
+    (`escrow/serializers.py::OrderCreateSerializer`).
+    """
+    value = Decimal(str(amount))
+    if value != value.to_integral_value():
+        raise InvalidAmountError(f"Montant XAF non entier : {value}")
+    return int(value)
+
+
+def parse_provider_amount(raw):
+    """Montant lu dans une réponse fournisseur, en `Decimal`, ou `None` s'il est absent,
+    illisible ou non fini (`NaN`, `Infinity` : une comparaison avec `NaN` lève, et
+    `Infinity` passerait pour un trop-perçu). L'appelant décide alors : voir
+    `escrow/services/collect.py`."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = Decimal(str(raw))
+    except InvalidOperation:
+        return None
+    return value if value.is_finite() else None
 
 
 # Statuts normalisés, alignés sur `PaymentTransaction.STATUS_CHOICES` — seul vocabulaire que
@@ -62,6 +99,10 @@ class ProviderResult:
       peut contenir des identifiants internes du fournisseur sans utilité pour le frontend).
       Seuls `reference`/`status`/`payment_flow`/`checkout_url` sont utiles au frontend — voir
       `escrow/views.py::initiate_payment`.
+    - `amount` / `currency` : montant réellement encaissé selon le fournisseur (`Decimal`) et
+      sa devise, renseignés par `verify_payment`. Comparés au montant attendu avant tout
+      crédit (`escrow/services/collect.py`, SPEC-03 R-27). `None` si le fournisseur ne les a
+      pas renvoyés.
     """
 
     provider_reference: str | None
@@ -69,6 +110,8 @@ class ProviderResult:
     payment_flow: str = FLOW_USSD
     checkout_url: str | None = None
     raw: dict = field(default_factory=dict)
+    amount: Decimal | None = None
+    currency: str | None = None
 
 
 class PaymentProviderClient(ABC):

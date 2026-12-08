@@ -413,40 +413,52 @@ if not DEBUG:
     )  # 30 jours
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = True
-    # Le healthcheck Docker interroge les sondes en HTTP sur localhost : sans cette exemption,
-    # il recevrait une redirection 301 vers HTTPS, que curl considère comme un succès.
-    SECURE_REDIRECT_EXEMPT = [r"^healthz(/live)?$"]
+
+# Le healthcheck Docker interroge les sondes en HTTP sur localhost : sans cette exemption,
+# il recevrait une redirection 301 vers HTTPS, que curl considère comme un succès. Définie
+# hors du bloc ci-dessus (sans effet tant que SECURE_SSL_REDIRECT est False) pour que le test
+# `test_probes_are_not_redirected_to_https` vérifie la vraie config quel que soit DEBUG.
+SECURE_REDIRECT_EXEMPT = [r"^healthz(/live)?$"]
 
 # Fournisseur Mobile Money actif (architecture multi-provider, voir
-# escrow/services/providers/) : "kpay" (intégrateur principal) ou "notchpay" (fournisseur
-# historique, conservé — ses webhooks avaient un problème de fiabilité en prod). Un seul actif
-# à la fois pour toute NOUVELLE opération ; les transactions déjà en cours gardent le
-# fournisseur qui les a traitées (`PaymentTransaction.provider`), y compris pour la
-# réconciliation (escrow/tasks.py) — changer cette variable n'affecte pas les paiements déjà
-# initiés avec l'autre fournisseur.
-PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "kpay")
+# escrow/services/providers/) : "notchpay" (par défaut) ou "kpay" (désactivé, voir
+# KPAY_ENABLED). Un seul actif à la fois pour toute NOUVELLE opération ; les transactions
+# déjà en cours gardent le fournisseur qui les a traitées (`PaymentTransaction.provider`), y
+# compris pour la réconciliation (escrow/tasks.py) — changer cette variable n'affecte pas les
+# paiements déjà initiés avec l'autre fournisseur.
+PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "notchpay")
 
-# KPay (agrégateur Mobile Money multi-pays — intégrateur principal, voir PAYMENT_PROVIDER
-# ci-dessus). Clés générées depuis l'écran "Applications" du dashboard KPay.
-# https://kpay.site/documentation
+# KPay — désactivé depuis décembre 2026 (tarifs trop élevés), code conservé. Pour le
+# rallumer : KPAY_ENABLED=true, puis PAYMENT_PROVIDER=kpay pour en faire le fournisseur actif.
+# Désactivé, il n'ouvre plus aucune opération et son webhook répond 404 ; la réconciliation
+# des transactions déjà ouvertes chez lui continue. https://kpay.site/documentation
+KPAY_ENABLED = os.getenv("KPAY_ENABLED", "False").lower() == "true"
 KPAY_BASE_URL = os.getenv("KPAY_BASE_URL", "https://admin.kpay.site")
 KPAY_API_KEY = os.getenv("KPAY_API_KEY", "")
 KPAY_SECRET_KEY = os.getenv("KPAY_SECRET_KEY", "")
 # Secret HMAC-SHA256 vérifiant la signature `X-KPAY-Signature` du webhook (escrow/views.py),
-# configuré dans le dashboard KPay. Vide = pas de vérification de signature (dev/tests) ; la
-# re-vérification via l'API (verify_payment) reste la mitigation — même politique que
-# NOTCHPAY_WEBHOOK_HASH ci-dessous.
+# configuré dans le dashboard KPay. Obligatoire hors DEBUG (SPEC-03, R-24) : vide, tout webhook
+# KPay est refusé (401), et le check `escrow.E002` bloque le démarrage si KPay est actif.
 KPAY_WEBHOOK_SECRET = os.getenv("KPAY_WEBHOOK_SECRET", "")
 
-# NotchPay (agrégateur Mobile Money : MTN MoMo + Orange Money Cameroun) — fournisseur
-# historique, toujours supporté (voir PAYMENT_PROVIDER).
+# NotchPay (agrégateur Mobile Money : MTN MoMo + Orange Money Cameroun) — fournisseur actif
+# par défaut (voir PAYMENT_PROVIDER).
 NOTCHPAY_BASE_URL = os.getenv("NOTCHPAY_BASE_URL", "https://api.notchpay.co")
 NOTCHPAY_PUBLIC_KEY = os.getenv("NOTCHPAY_PUBLIC_KEY", "")
 NOTCHPAY_PRIVATE_KEY = os.getenv("NOTCHPAY_PRIVATE_KEY", "")
 # « Webhook hash » NotchPay : secret HMAC-SHA256 vérifiant la signature `x-notch-signature`
-# du webhook (escrow/views.py). Vide = pas de vérification de signature (dev/tests), la
-# re-vérification via l'API reste la mitigation. Voir REFACTOR_PLAN.md (PR 5).
+# du webhook (escrow/views.py). Obligatoire hors DEBUG (SPEC-03, R-24) : vide, tout webhook
+# NotchPay est refusé (401), et le check `escrow.E002` bloque le démarrage si NotchPay est
+# actif. En DEBUG seulement, vide = pas de vérification (dev local).
 NOTCHPAY_WEBHOOK_HASH = os.getenv("NOTCHPAY_WEBHOOK_HASH", "")
+
+# Contrôle du montant encaissé avant de créditer une commande (SPEC-03, R-27) :
+# "enforce" (défaut) : montant inférieur, devise différente ou montant absent de la réponse
+# fournisseur ⇒ collecte `failed`, commande non créditée, erreur loggée (Sentry). Montant
+# supérieur ⇒ commande créditée, erreur loggée pour rembourser l'excédent à la main.
+# "log" : les écarts sont seulement loggés, la commande est créditée comme avant. À utiliser
+# le temps de vérifier les noms de champs d'un fournisseur (ex. réactivation de KPay).
+COLLECT_AMOUNT_CHECK = os.getenv("COLLECT_AMOUNT_CHECK", "enforce").lower()
 
 # SMS OTP : "console" (défaut, log local, pas d'appel réseau — dev/tests) ou "twilio" (prod)
 SMS_BACKEND = os.getenv("SMS_BACKEND", "console")

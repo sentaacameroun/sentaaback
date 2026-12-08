@@ -309,10 +309,17 @@ def reconcile_pending_collects():
             apply_verified_collect_result(locked, result)
             final_status = locked.status
             attempts_after = locked.reconciliation_attempts
+            amount_refused = final_status == "failed" and "amount_mismatch" in (
+                locked.raw_response or {}
+            )
 
         if final_status in ("successful", "failed"):
             resolved += 1
-            if final_status == "failed":
+            if amount_refused:
+                # Déjà loggé en détail par apply_verified_collect_result (SPEC-03, R-27) :
+                # paiement reçu mais insuffisant, à rembourser — pas un échec fournisseur.
+                pass
+            elif final_status == "failed":
                 logger.error(
                     "Réconciliation collecte : paiement %s marqué FAILED par le fournisseur "
                     "(order %s, ref %s) — l'acheteur doit retenter",

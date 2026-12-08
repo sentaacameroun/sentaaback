@@ -1,4 +1,5 @@
 from decimal import Decimal
+from decimal import ROUND_CEILING
 
 from rest_framework import serializers
 
@@ -14,6 +15,15 @@ from marketplace.models import Offer
 # défaut sûr, l'essentiel du correctif est que le champ soit read_only et recalculé ici.
 SHIPPING_BASE_FEE = Decimal("500")
 SHIPPING_FEE_PER_KM = Decimal("100")
+SERVICE_FEE_RATE = Decimal("0.03")
+
+
+def round_up_xaf(amount):
+    """Arrondi d'un frais à l'entier XAF supérieur (SPEC-03, R-28 ; décision du
+    développeur, 2026-12-04) : le XAF n'a pas de sous-unité, et la plateforme ne perd
+    jamais de centimes. Les montants envoyés aux fournisseurs sont ensuite garantis entiers
+    (`escrow.services.providers.to_xaf_units`)."""
+    return Decimal(amount).quantize(Decimal("1"), rounding=ROUND_CEILING)
 
 
 class OrderSerializer(serializers.ModelSerializer):
@@ -75,7 +85,23 @@ class OrderCreateSerializer(serializers.ModelSerializer):
             )
         if listing.status != "active":
             raise serializers.ValidationError("Cet article n'est plus disponible.")
+        price, _ = self._resolve_price(listing)
+        if price != price.to_integral_value():
+            # Le XAF n'a pas de sous-unité (SPEC-03, R-28) : une commande à 1000,50 ne
+            # pourrait jamais être payée (`to_xaf_units` refuse les centimes).
+            raise serializers.ValidationError(
+                "Le prix de l'article doit être un montant entier en FCFA."
+            )
         return data
+
+    def _resolve_price(self, listing):
+        """Prix retenu et offre associée : une négociation acceptée (marketplace.Offer)
+        prime sur le prix catalogue."""
+        accepted_offer = Offer.objects.filter(
+            listing=listing, buyer=self.context["request"].user, status="accepted"
+        ).first()
+        price = accepted_offer.proposed_price if accepted_offer else listing.price
+        return Decimal(price), accepted_offer
 
     def _compute_shipping_fee(self, listing, validated_data):
         # Distance vendeur → point de livraison. Si l'une des coordonnées manque
@@ -93,19 +119,14 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         # haversine_km renvoie un float : passer par str() pour une conversion Decimal
         # exacte (jamais float * Decimal sur de l'argent).
         fee = SHIPPING_BASE_FEE + SHIPPING_FEE_PER_KM * Decimal(str(distance_km))
-        return fee.quantize(Decimal("0.01"))
+        return round_up_xaf(fee)
 
     def create(self, validated_data):
         listing = validated_data["listing"]
         buyer = self.context["request"].user
+        price, accepted_offer = self._resolve_price(listing)
 
-        # Une négociation acceptée (marketplace.Offer) prime sur le prix catalogue.
-        accepted_offer = Offer.objects.filter(
-            listing=listing, buyer=buyer, status="accepted"
-        ).first()
-        price = accepted_offer.proposed_price if accepted_offer else listing.price
-
-        service_fee = price * Decimal("0.03")
+        service_fee = round_up_xaf(price * SERVICE_FEE_RATE)
         # `shipping_fee` n'est pas un champ d'entrée : recalculé côté serveur, jamais lu
         # depuis l'entrée client (voir `Meta.fields`).
         shipping_fee = self._compute_shipping_fee(listing, validated_data)
