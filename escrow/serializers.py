@@ -4,6 +4,7 @@ from decimal import ROUND_CEILING
 from rest_framework import serializers
 
 from .models import Order
+from .services.providers import active_provider_supports_hosted_page
 from .models import PaymentTransaction
 from logistics.geo import haversine_km
 from marketplace.models import Offer
@@ -172,6 +173,13 @@ class InitiatePaymentSerializer(serializers.Serializer):
             raise serializers.ValidationError(
                 "phone_number et channel doivent être fournis ensemble (paiement direct), "
                 "ou omis tous les deux (page hébergée)."
+            )
+        if not has_channel and not active_provider_supports_hosted_page():
+            # NotchPay : paiement par invite sur le téléphone uniquement, jamais de page
+            # hébergée. Sans numéro ni opérateur, il n'y a rien à pousser.
+            raise serializers.ValidationError(
+                "phone_number et channel sont obligatoires : le paiement se valide par "
+                "une invite sur votre téléphone Mobile Money."
             )
         if not has_channel and not attrs.get("return_url"):
             raise serializers.ValidationError(

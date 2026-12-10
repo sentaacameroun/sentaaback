@@ -26,8 +26,10 @@ from django.utils import timezone
 
 from escrow.models import PaymentTransaction
 from escrow.services.delivery_hooks import on_order_paid
+from escrow.services.providers import FLOW_USSD
 from escrow.services.providers import get_payment_client
 from escrow.services.providers import PaymentProviderError
+from escrow.services.providers import PaymentRejectedError
 from escrow.services.providers import STATUS_FAILED
 from escrow.services.providers import STATUS_SUCCESSFUL
 
@@ -54,6 +56,12 @@ class CollectAlreadyInProgress(CollectError):
 
 class CollectInitializationFailed(CollectError):
     """Aucun fournisseur actif, ou l'initialisation a échoué chez lui ; slot libéré."""
+
+
+class CollectPhoneRejected(CollectError):
+    """Le fournisseur refuse le numéro (invalide, ou d'un autre opérateur que celui choisi) ;
+    slot libéré. L'acheteur doit corriger sa saisie : réessayer à l'identique est inutile.
+    """
 
 
 def current_pending_collect(order):
@@ -170,8 +178,9 @@ class CollectService:
         Ouvre une session de paiement pour `order`, ou reprend celle déjà en cours.
 
         Renvoie la collecte `pending` à présenter au frontend (`payment_flow`,
-        `checkout_url`). `phone_number`/`channel` vides ensemble = mode page hébergée
-        (`return_url` alors requise, garanti par `InitiatePaymentSerializer`).
+        `checkout_url`). `phone_number`/`channel` vides ensemble = mode page hébergée,
+        réservé aux fournisseurs qui la proposent (pas NotchPay : push uniquement, garanti
+        par `InitiatePaymentSerializer`).
 
         Lève :
         - `OrderNotPayable` : commande pas en attente de paiement, ou créditée à l'instant
@@ -179,6 +188,8 @@ class CollectService:
         - `CollectVerificationPending` : collecte périmée invérifiable (R-23), laissée
           `pending` pour la réconciliation ;
         - `CollectAlreadyInProgress` : course concurrente perdue sur le slot ;
+        - `CollectPhoneRejected` : numéro refusé par le fournisseur (invalide ou d'un autre
+          opérateur) ; le slot réservé est libéré ;
         - `CollectInitializationFailed` : aucun fournisseur actif, ou initialisation
           refusée ; le slot réservé est libéré.
         """
@@ -242,12 +253,42 @@ class CollectService:
                 cancel_url=cancel_url,
                 description=f"Paiement escrow commande {order.id}",
             )
-        except PaymentProviderError:
+        except PaymentRejectedError:
+            # Saisie à corriger (numéro invalide, ou d'un autre opérateur) : pas une panne.
+            logger.warning(
+                "Numéro refusé par %s pour order %s (canal %s)",
+                client.name,
+                order.id,
+                channel,
+            )
+            _release_slot(txn, "phone_rejected")
+            raise CollectPhoneRejected() from None
+        except PaymentProviderError as exc:
             logger.exception(
                 "Échec d'initialisation du paiement %s pour order %s",
                 client.name,
                 order.id,
             )
+            if exc.provider_reference:
+                # Appel ambigu (le fournisseur a créé la transaction, mais on ignore si
+                # l'invite est partie) : libérer le créneau ferait ignorer le webhook d'un
+                # paiement que l'acheteur a pu valider, et la réconciliation ne le verrait
+                # pas (elle exclut les lignes sans `provider_reference`). On garde donc la
+                # ligne `pending` avec sa référence ; la réconciliation tranche, et une
+                # invite jamais partie expire côté fournisseur (statut `expired`, échec).
+                txn.provider = client.name
+                txn.provider_reference = exc.provider_reference
+                txn.payment_flow = FLOW_USSD
+                txn.raw_response = {"error": "charge_call_ambiguous"}
+                txn.save(
+                    update_fields=[
+                        "provider",
+                        "provider_reference",
+                        "payment_flow",
+                        "raw_response",
+                    ]
+                )
+                raise CollectVerificationPending() from None
             # Le slot réservé ne doit pas rester `pending` indéfiniment pour un appel qui n'a
             # jamais abouti côté fournisseur : le libérer immédiatement plutôt que d'attendre
             # la réconciliation (`reconcile_pending_collects` ne revérifie que les lignes

@@ -24,7 +24,22 @@ class PaymentProviderError(Exception):
     Chaque client fournisseur (NotchPayError, KPayError, ...) sous-classe celle-ci, pour que
     les appelants puissent choisir de capturer soit l'erreur générique (chemin provider-
     agnostique : views/tasks/payouts), soit l'erreur spécifique (tests).
+
+    `provider_reference` : référence fournisseur DÉJÀ créée au moment de l'échec, quand
+    l'appel est ambigu (NotchPay : la transaction existe, mais l'appel qui déclenche
+    l'invite a expiré ou échoué sans qu'on sache si elle est partie). L'appelant doit alors
+    la conserver au lieu de libérer son créneau : l'acheteur peut valider l'invite et le
+    paiement serait encaissé sans jamais être retrouvé.
     """
+
+    provider_reference = None
+
+
+class PaymentRejectedError(PaymentProviderError):
+    """Le fournisseur refuse la demande à cause de ses données (HTTP 422) : numéro invalide
+    ou n'appartenant pas à l'opérateur choisi. Ce n'est ni une panne ni un défaut de
+    configuration : réessayer à l'identique ne sert à rien, l'utilisateur doit corriger sa
+    saisie."""
 
 
 class InvalidAmountError(PaymentProviderError):
@@ -118,6 +133,10 @@ class PaymentProviderClient(ABC):
     """Un client par fournisseur. Voir `escrow/services/providers/notchpay.py` et
     `escrow/services/providers/kpay.py` pour les implémentations concrètes."""
 
+    #: `True` si le fournisseur sait proposer une page hébergée (aucun `phone`/`channel`).
+    #: `False` : paiement par invite sur le téléphone uniquement (NotchPay, mode push).
+    supports_hosted_page = False
+
     #: Identifiant court du fournisseur — doit correspondre à une valeur de
     #: `PaymentTransaction.PROVIDERS` (stocké sur chaque transaction pour la traçabilité et
     #: pour que la réconciliation interroge le bon fournisseur — voir escrow/tasks.py).
@@ -144,8 +163,8 @@ class PaymentProviderClient(ABC):
         `channel` fourni → paiement direct (KPay : push USSD). `channel` absent → mode page
         hébergée explicite (KPay : mode GATEWAY, nécessite alors `return_url` — fournie par
         le frontend, voir `escrow/serializers.py::InitiatePaymentSerializer`) ; les
-        fournisseurs qui n'ont qu'un seul mode (NotchPay, toujours page hébergée) ignorent
-        ces deux derniers arguments.
+        fournisseurs sans page hébergée (`supports_hosted_page = False`, NotchPay : push
+        uniquement) exigent `phone` et `channel` et ignorent `return_url`/`cancel_url`.
         """
 
     @abstractmethod
@@ -162,8 +181,10 @@ class PaymentProviderClient(ABC):
         currency,
         reference=None,
         description="",
+        beneficiary_name=None,
     ) -> ProviderResult:
-        """Initie un reversement (vendeur ou coursier)."""
+        """Initie un reversement (vendeur ou coursier). `beneficiary_name` : nom du
+        titulaire du compte, transmis aux fournisseurs qui l'acceptent (NotchPay)."""
 
     @abstractmethod
     def verify_transfer(self, provider_reference) -> ProviderResult:

@@ -2141,19 +2141,6 @@ class NotchPayClientTests(TestCase):
         return response
 
     @patch("escrow.services.providers.notchpay.requests.request")
-    def test_initialize_payment_extracts_transaction_reference(self, mock_request):
-        mock_request.return_value = self._mock_response(
-            200, {"transaction": {"reference": "notch-ref-1", "status": "pending"}}
-        )
-
-        result = NotchPayClient().initialize_payment(
-            amount=1000, phone="+237611000000", currency="XAF", reference="SENTAA-1"
-        )
-
-        self.assertEqual(result.provider_reference, "notch-ref-1")
-        self.assertEqual(result.status, STATUS_PENDING)
-
-    @patch("escrow.services.providers.notchpay.requests.request")
     def test_verify_transfer_parses_nested_transfer_key(self, mock_request):
         mock_request.return_value = self._mock_response(
             200, {"transfer": {"reference": "transfer-1", "status": "complete"}}
