@@ -4,6 +4,8 @@ from django.conf import settings
 from django.core.validators import FileExtensionValidator
 from django.db import models
 
+from jobs.storage import get_private_storage
+
 
 class JobOffer(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -47,10 +49,13 @@ class JobApplication(models.Model):
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="my_job_apps"
     )
 
+    # Stockage privé (SPEC-06 lot 1, R-56) : jamais sur `default`, servi publiquement par
+    # nginx. Accès uniquement via `GET /job-applications/{id}/cv/` (URL signée, 5 min).
     cv_file = models.FileField(
         null=True,
         blank=True,
         upload_to="cvs/%Y/%m/",
+        storage=get_private_storage,
         validators=[FileExtensionValidator(allowed_extensions=["pdf"])],
     )
     message = models.TextField(help_text="Lettre de motivation courte")
