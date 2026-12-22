@@ -487,6 +487,98 @@ Constats faits pendant la refonte (antérieurs à celle-ci) :
 - [ ] Libellés en anglais dans l'admin : champs de modèles sans `verbose_name` (migrations
       nécessaires) et quelques textes d'Unfold, livré sans traduction.
 
+## Hors plan — NotchPay en mode push (branche `feat/notchpay-push-mode`)
+Décision du développeur (2026-12-10) : NotchPay remplace KPay et fonctionne **uniquement en mode
+push** (invite sur le téléphone), jamais en page hébergée. Référence : le skill
+`.claude/skills/notchpay-integration` (constats vérifiés en sandbox le 10 décembre 2026).
+
+- [x] Code (2026-12-10). `DEBUG=False pytest` : 386 passed (30 nouveaux dans
+  `escrow/test_notchpay_push.py`) ; `ruff` propre.
+  - Encaissement en deux appels (`POST /payments`, puis `POST /payments/{trx}` avec le canal
+    `cm.mtn`/`cm.orange`) ; `phone_number` et `channel` deviennent obligatoires tant que le
+    fournisseur actif n'a pas de page hébergée (KPay, éteint, la garde).
+  - Authentification alignée sur le skill : clé publique dans `Authorization` sur tout appel,
+    clé privée dans `X-Grant` pour `/transfers`. Avant, la clé privée partait dans
+    `Authorization` et le bénéficiaire au format `recipient` : **confirmé en sandbox** :
+    ces reversements ne pouvaient pas aboutir.
+  - Transfert au format du skill (`channel`, `beneficiary{phone,name}`, `description`
+    obligatoire) et envoi de notre clé d'idempotence comme `reference` : NotchPay refuse une
+    référence déjà utilisée, ce qui règle côté fournisseur le point « à vérifier » de SPEC-02.
+  - 422 du fournisseur (numéro invalide, ou d'un autre opérateur) ⇒ `400` côté API avec slot
+    libéré, au lieu d'un `502` ; statut `expired` traité comme un échec.
+- Revue `escrow-reviewer`, 1re passe : **changements demandés**, corrigés :
+  - **B1 — paiement encaissé mais jamais crédité.** Si le 2e appel (qui déclenche l'invite)
+    expire ou renvoie un 5xx, l'invite a pu partir. Le créneau était libéré sans garder le
+    `trx` : l'acheteur validait, NotchPay encaissait, et ni le webhook ni la réconciliation ne
+    retrouvaient le paiement. Désormais la ligne reste `pending` avec son `trx`
+    (`charge_call_ambiguous`), l'appel répond 409, la réconciliation tranche ; une invite
+    jamais partie expire chez NotchPay (`expired`, échec). Un 422 libère toujours le créneau.
+  - **B2 — reversement rejeté (422).** Aucun double paiement possible (la référence envoyée
+    ne sert qu'une fois). La ligne `failed` garde le détail du refus
+    (`raw_response.error = payout_rejected`), clé non consommée, relances bornées à 5.
+- Revue `escrow-reviewer`, 2e passe : **APPROUVÉ** (2026-12-10). Trois réserves non bloquantes :
+  - **R1 — session « fantôme ».** Si le 5xx du 2e appel survient alors que l'invite n'est jamais
+    partie, la commande reste bloquée sur cette session tant que NotchPay ne la passe pas en
+    `expired`. Le délai d'expiration n'est pas documenté : **à confirmer en sandbox**.
+  - **R2** : levée, voir « Vérifié en sandbox » plus bas (restent R1 et les webhooks réels).
+  - **R3** : pas de test concurrent sur le push (dette mineure), voir plus bas.
+- À traiter dans **SPEC-02**, relevé par la revue :
+  - [ ] **B2, reste** : si l'appel d'un transfert a abouti chez NotchPay mais que la réponse
+    est perdue, la relance reçoit un 422 « référence déjà utilisée » : le transfert existe
+    mais reste `failed` localement, sans `trf.…`, jamais rattaché. Il faut l'état `submitted`
+    de la spec et un moyen de retrouver le transfert (le skill ne documente pas de recherche
+    par `merchant_reference`). Vérifié en sandbox : un 422 de validation ne consomme pas la
+    référence.
+  - [ ] **B3 — canal de reversement.** Le reversement part sur le canal de la collecte de
+    l'acheteur avec le numéro du vendeur ou du coursier : acheteur MTN et vendeur Orange ⇒
+    `cm.mtn` avec un numéro Orange ⇒ 422 « Invalid CM Mobile Money », rejoué à l'identique
+    jusqu'à la borne. Les paiements entre opérateurs différents sont courants : c'est
+    bloquant avant la production. Corrigé par le compte de paiement du bénéficiaire
+    (décisions 1 et 2 de SPEC-02), ou à défaut par l'essai du canal suivant où `payout = 1` (sûr : un 422 de validation ne
+    consomme pas la référence, vérifié en sandbox).
+  - Aucun test concurrent ajouté sur le push : la contrainte unique « une collecte `pending`
+    par commande » et la reprise de session (testée) l'assurent.
+- **Vérifié en sandbox** (2026-12-10, clés de test valides ; scripts jetables hors dépôt, clés
+  lues dans l'environnement) :
+  - Le vrai `NotchPayClient` de bout en bout : push MTN et Orange (`complete` ⇒ `successful`),
+    numéros d'échec `…002` et `…004` ⇒ `failed`, montant et devise relus identiques à ceux
+    envoyés (`transaction.amount`, `transaction.currency` : le contrôle R-27 lit les bons
+    champs), numéro Orange sur le canal MTN ⇒ `PaymentRejectedError`, transfert MTN ⇒
+    `successful`, même référence rejouée ⇒ refusée, transfert Orange ⇒ refusé.
+  - **Ancien code, ne pouvait pas aboutir contre le sandbox** : `GET /payments/{trx}` et
+    `GET /transfers/{trf}` avec la clé privée dans `Authorization` renvoient `401` ; l'ancien
+    format de transfert (`recipient`) donnait `401`, puis `422 « channel required »` même avec
+    `X-Grant`. Donc, avant ce lot, ni la réconciliation des collectes et des reversements ni
+    les reversements eux-mêmes ne fonctionnaient : le webhook était le seul chemin de crédit.
+    Si staging contient des lignes `pending` ou `failed` de cette période, les revoir.
+  - `GET /channels` : MTN `payout = 1`, Orange `payout = 0` (retraits Orange refusés par
+    NotchPay : « The selected channel is invalid »).
+  - Un `422` de validation sur un transfert (numéro d'un autre opérateur) **ne consomme pas la
+    référence** : réessayer sur l'autre canal avec la même clé d'idempotence est sûr.
+  - Sandbox : `fees = []`, `charge = customer`, `amount == amounts.total`.
+- Reste **non vérifié** : le délai d'expiration d'une invite jamais partie (R1), les webhooks
+  réels (signature `hsk_…`, format, événements `transfer.*`), les frais et `charge` en
+  production, `/channels` en live.
+- Écarts du skill **non traités dans ce lot** :
+  - [ ] **Orange en maintenance pour les retraits** (`payout=0` dans `/channels`, décembre
+    2026) : un vendeur ou un coursier Orange ne peut pas être payé aujourd'hui. Lire
+    `GET /channels?country=CM` avant chaque encaissement et retrait (cache de quelques
+    minutes), et renvoyer une erreur listant les opérateurs disponibles. Pèse sur les
+    décisions 2 et 3 de SPEC-02.
+  - [ ] **Vérification active** : le webhook NotchPay n'arrive qu'une fois sur cinq. Il faut une
+    consultation programmée après chaque invite (15 s, 30 s, 1, 2, 3, 5, 10, 20, 30 min), un
+    balayage toutes les 10 min, et un endpoint « J'ai payé » limité en débit. Aujourd'hui, la
+    réconciliation ne reprend une collecte qu'après 30 minutes.
+  - [ ] Webhook : alerte critique sur `transfer.reversed` (aucune écriture automatique),
+    montant à lire dans `data.amount` et non `data.amounts.total`.
+  - [ ] Frais de retrait à la charge du marchand, en plus du montant (le solde NotchPay est
+    débité de `amount + fee`) : à intégrer au calcul de marge de SPEC-07, et solde à
+    surveiller (`GET /balance`).
+  - Le secret de signature du webhook s'appelle `NOTCHPAY_WEBHOOK_HASH` ici et
+    `NOTCHPAY_HASH_KEY` dans le skill : c'est la même clé `hsk_…`, nom conservé.
+- ⚠️ `.env` local du développeur : `PAYMENT_PROVIDER=kpay` y est encore, ce qui fait échouer
+  `manage.py` (`escrow.E001`). Mettre `notchpay` ou supprimer la ligne.
+
 ## Revue backend de décembre 2026 — specs à planifier
 Revue complète en lecture seule de `dev` (`6006eee`) : 85 remarques (`R-01` à `R-85`), dont
 15 P0, consignées dans `docs/REVUE_BACKEND_2026-12.md` et traitées par 9 specs dans

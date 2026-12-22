@@ -22,6 +22,7 @@ from escrow.services.collect import apply_verified_collect_result
 from escrow.services.collect import CollectAlreadyInProgress
 from escrow.services.collect import CollectError
 from escrow.services.collect import CollectInitializationFailed
+from escrow.services.collect import CollectPhoneRejected
 from escrow.services.collect import CollectService
 from escrow.services.collect import CollectVerificationPending
 from escrow.services.collect import current_pending_collect
@@ -70,6 +71,11 @@ _COLLECT_ERROR_RESPONSES = {
         "Un paiement est déjà en cours pour cette commande, réessayez",
     ),
     CollectInitializationFailed: (502, "Impossible d'initier le paiement, réessayez"),
+    CollectPhoneRejected: (
+        400,
+        "Numéro refusé : vérifiez le numéro et choisissez l'opérateur (MTN ou Orange) "
+        "auquel il appartient",
+    ),
 }
 
 

@@ -22,6 +22,7 @@ from .base import FLOW_USSD
 from .base import InvalidAmountError
 from .base import PaymentProviderClient
 from .base import PaymentProviderError
+from .base import PaymentRejectedError
 from .base import ProviderResult
 from .base import STATUS_FAILED
 from .base import STATUS_PENDING
@@ -43,6 +44,13 @@ def is_provider_enabled(name):
     if name == "kpay":
         return bool(getattr(settings, "KPAY_ENABLED", False))
     return name in _PROVIDERS
+
+
+def active_provider_supports_hosted_page():
+    """Le fournisseur actif propose-t-il une page hébergée ? Sinon, `phone_number` et
+    `channel` sont obligatoires pour payer (voir `InitiatePaymentSerializer`)."""
+    provider_cls = _PROVIDERS.get(settings.PAYMENT_PROVIDER)
+    return bool(provider_cls and provider_cls.supports_hosted_page)
 
 
 def get_payment_client(provider_name=None):
@@ -80,6 +88,7 @@ __all__ = [
     "InvalidAmountError",
     "PaymentProviderClient",
     "PaymentProviderError",
+    "PaymentRejectedError",
     "ProviderResult",
     "STATUS_FAILED",
     "STATUS_PENDING",
@@ -91,6 +100,7 @@ __all__ = [
     "NotchPayClient",
     "NotchPayError",
     "get_payment_client",
+    "active_provider_supports_hosted_page",
     "is_provider_enabled",
     "to_xaf_units",
 ]

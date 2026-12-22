@@ -33,6 +33,7 @@ class KPayClient(PaymentProviderClient):
     FAILED/CANCELLED normalisés ici vers le vocabulaire commun (voir `.base`)."""
 
     name = "kpay"
+    supports_hosted_page = True
 
     def __init__(self):
         self.base_url = settings.KPAY_BASE_URL.rstrip("/")
@@ -153,6 +154,7 @@ class KPayClient(PaymentProviderClient):
         currency,
         reference=None,
         description="",
+        beneficiary_name=None,
     ):
         payload = {
             "amount": to_xaf_units(amount),

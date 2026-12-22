@@ -6,8 +6,22 @@ from django.db import transaction
 from escrow.models import PaymentTransaction
 from escrow.services.providers import get_payment_client
 from escrow.services.providers import PaymentProviderError
+from escrow.services.providers import PaymentRejectedError
 
 logger = logging.getLogger(__name__)
+
+
+def _failure_detail(exc):
+    """
+    Trace d'un appel de reversement échoué, conservée sur la ligne `failed`. Un refus du
+    fournisseur (HTTP 422) est distingué d'une panne : avec la clé d'idempotence envoyée comme
+    `reference`, un 422 « référence déjà utilisée » signifie que le transfert EXISTE chez le
+    fournisseur alors que nous n'avons pas vu sa réponse — à rattacher à la main, la relance
+    ne le débloquera jamais. Le détail permet de le reconnaître sans relire les logs.
+    """
+    if isinstance(exc, PaymentRejectedError):
+        return {"error": "payout_rejected", "detail": str(exc)[:500]}
+    return {"error": "payout_call_failed"}
 
 
 def release_escrow_funds(order, idempotency_key=None):
@@ -68,6 +82,7 @@ def release_escrow_funds(order, idempotency_key=None):
             currency="XAF",
             reference=idempotency_key,
             description=f"Reversement vendeur commande {order.id}",
+            beneficiary_name=f"{seller.first_name} {seller.last_name}".strip(),
         )
         try:
             # Savepoint (`atomic`) autour du create : si un appel concurrent a déjà
@@ -93,7 +108,7 @@ def release_escrow_funds(order, idempotency_key=None):
                 order.id,
                 idempotency_key,
             )
-    except PaymentProviderError:
+    except PaymentProviderError as exc:
         logger.exception(
             "Échec du reversement vendeur (%s) pour order %s ; réconciliation manuelle "
             "nécessaire",
@@ -114,7 +129,7 @@ def release_escrow_funds(order, idempotency_key=None):
             channel=channel,
             phone_number=phone_number,
             status="failed",
-            raw_response={"error": "payout_call_failed"},
+            raw_response=_failure_detail(exc),
         )
 
 
@@ -180,6 +195,7 @@ def pay_courier_for_delivery(delivery):
             currency="XAF",
             reference=idempotency_key,
             description=f"Reversement livreur commande {order.id}",
+            beneficiary_name=f"{courier.first_name} {courier.last_name}".strip(),
         )
         try:
             # Savepoint autour du create : un appel concurrent portant la même clé casse le
@@ -203,7 +219,7 @@ def pay_courier_for_delivery(delivery):
                 delivery.id,
                 idempotency_key,
             )
-    except PaymentProviderError:
+    except PaymentProviderError as exc:
         logger.exception(
             "Échec du reversement livreur (%s) pour delivery %s ; réconciliation nécessaire",
             client.name if client else "aucun fournisseur actif",
@@ -222,5 +238,5 @@ def pay_courier_for_delivery(delivery):
             channel=channel,
             phone_number=str(courier.phone_number),
             status="failed",
-            raw_response={"error": "payout_call_failed"},
+            raw_response=_failure_detail(exc),
         )
