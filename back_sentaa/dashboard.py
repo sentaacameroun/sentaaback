@@ -18,6 +18,7 @@ from django.utils import timezone
 from back_sentaa.admin_ui import can_view
 from back_sentaa.admin_ui import changelist_url
 from back_sentaa.admin_ui import get_model_admin
+from escrow.models import Dispute
 from escrow.models import Order
 from escrow.services.payouts import blocked_payouts
 from escrow.services.payouts import held_payouts
@@ -26,9 +27,9 @@ from marketplace.models import Listing
 from users.models import User
 
 # Commandes payées par l'acheteur et pas encore clôturées.
-IN_PROGRESS_STATUSES = ("paid_escrow", "shipped", "delivered", "received")
-# Fonds encaissés et ni reversés ni remboursés : les litiges restent bloqués.
-HELD_FUNDS_STATUSES = IN_PROGRESS_STATUSES + ("disputed",)
+IN_PROGRESS_STATUSES = ("paid_escrow", "shipped", "delivered")
+# Fonds encaissés et ni reversés ni remboursés (litige, remboursement pas encore parti).
+HELD_FUNDS_STATUSES = IN_PROGRESS_STATUSES + ("disputed", "refund_pending")
 
 TREND_DAYS = 30
 ACTIVITY_DAYS = 7
@@ -41,6 +42,7 @@ DELIVERY_STATUS_TONES = {
     "in_transit": "info",
     "delivered": "success",
     "failed": "danger",
+    "cancelled": "danger",
 }
 
 
@@ -182,15 +184,15 @@ def _todo(request):
                 }
             )
 
-    if can_view(request, "escrow.Order"):
-        disputed = Order.objects.filter(status="disputed").count()
+    if can_view(request, "escrow.Dispute"):
+        disputed = Dispute.objects.filter(decision="").count()
         if disputed:
             todo.append(
                 {
                     "title": "Commandes en litige",
                     "detail": "Les fonds restent bloqués jusqu'à résolution.",
                     "count": disputed,
-                    "url": changelist_url("escrow.Order", "status__exact=disputed"),
+                    "url": changelist_url("escrow.Dispute", "decision__isempty=1"),
                 }
             )
 

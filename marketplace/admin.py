@@ -8,6 +8,7 @@ from .models import ListingFavorite
 from .models import ListingImage
 from .models import Offer
 from back_sentaa.dashboard import format_money
+from common.admin import SaveChangedFieldsOnlyMixin
 from common.admin import SentaaModelAdmin
 from common.images.admin import image_preview_html
 
@@ -36,13 +37,14 @@ class CategoryAdmin(SentaaModelAdmin):
 
 
 @admin.register(Listing)
-class ListingAdmin(SentaaModelAdmin):
+class ListingAdmin(SaveChangedFieldsOnlyMixin, SentaaModelAdmin):
     list_display = (
         "title",
         "seller",
         "company",
         "category",
         "price_display",
+        "quantity",
         "city",
         "status",
         "is_promoted",
@@ -67,7 +69,9 @@ class OfferAdmin(SentaaModelAdmin):
         "listing",
         "buyer",
         "price_display",
+        "quantity",
         "status_label",
+        "expires_at",
         "last_offered_by",
         "updated_at",
     )
@@ -76,6 +80,9 @@ class OfferAdmin(SentaaModelAdmin):
         "listing",
         "buyer",
         "proposed_price",
+        "quantity",
+        "accepted_at",
+        "expires_at",
         "last_offered_by",
         "created_at",
     )

@@ -6,5 +6,6 @@
 {% block content %}
 <p style="margin:0 0 16px;">Bonjour {{ buyer.first_name }},</p>
 <p style="margin:0 0 16px;">Votre commande <strong>{{ order.listing.title }}</strong> a été livrée. Confirmez la réception dans l'application dès que possible, afin que les fonds soient libérés au vendeur.</p>
+<p style="margin:0 0 16px;">Un problème avec l'article ? Ouvrez un litige depuis la commande. Sans retour de votre part, le vendeur sera payé automatiquement le {{ order.deadline_at|date:"d/m/Y à H:i" }} (UTC).</p>
 <p style="margin:0;">— L'équipe Senta'a</p>
 {% endblock %}

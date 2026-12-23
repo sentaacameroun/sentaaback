@@ -1,9 +1,11 @@
 import uuid
+from datetime import timedelta
 
 from cloudinary.models import CloudinaryField
 from django.conf import settings
 from django.core.validators import MinValueValidator
 from django.db import models
+from django.utils import timezone
 
 from common.images.validators import ImageFileValidator
 from users.models import User
@@ -54,6 +56,9 @@ class Category(models.Model):
 class Listing(models.Model):
     STATUS_CHOICES = (
         ("active", "Active"),
+        # Plus d'unité disponible : `reserved` tant qu'une commande non payée en retient
+        # (elles peuvent revenir en vente), `sold` ensuite. Voir marketplace/stock.py.
+        ("reserved", "Réservé"),
         ("sold", "Vendu"),
         ("archived", "Archivé"),
     )
@@ -78,6 +83,10 @@ class Listing(models.Model):
     )
     city = models.CharField(max_length=100, default="Douala")  # Focus initial Cameroun
 
+    # Unités encore disponibles à la vente (SPEC-01). Une commande les retire dès sa création
+    # et les rend si elle n'aboutit pas : uniquement via marketplace/stock.py, sous verrou.
+    quantity = models.PositiveIntegerField("quantité disponible", default=1)
+
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="active")
     is_promoted = models.BooleanField(default=False)  # Pour le modèle freemium
 
@@ -88,6 +97,12 @@ class Listing(models.Model):
         ordering = ["-is_promoted", "-created_at"]
         indexes = [
             models.Index(fields=["status", "city"]),
+        ]
+        constraints = [
+            # Garde-fou dur contre la survente, même si un code oubliait le verrou.
+            models.CheckConstraint(
+                check=models.Q(quantity__gte=0), name="listing_quantity_not_negative"
+            )
         ]
 
     def __str__(self):
@@ -132,7 +147,15 @@ class Offer(models.Model):
     proposed_price = models.DecimalField(
         max_digits=12, decimal_places=2, validators=[MinValueValidator(0)]
     )
+    # Nombre d'unités négociées ; `proposed_price` reste un prix PAR UNITÉ. Une commande n'en
+    # profite que pour cette quantité exacte (voir `Offer.usable_for`).
+    quantity = models.PositiveIntegerField(
+        "quantité", default=1, validators=[MinValueValidator(1)]
+    )
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="pending")
+    # Une offre acceptée n'engage le vendeur que pour un temps limité (SPEC-01, R-42).
+    accepted_at = models.DateTimeField("acceptée le", null=True, blank=True)
+    expires_at = models.DateTimeField("valable jusqu'au", null=True, blank=True)
     last_offered_by = models.ForeignKey(
         User, on_delete=models.CASCADE, related_name="offers_proposed"
     )
@@ -146,6 +169,27 @@ class Offer(models.Model):
 
     def __str__(self):
         return f"Offre {self.proposed_price} sur {self.listing.title} ({self.status})"
+
+    def mark_accepted(self):
+        self.status = "accepted"
+        self.accepted_at = timezone.now()
+        self.expires_at = self.accepted_at + timedelta(
+            hours=settings.OFFER_VALIDITY_HOURS
+        )
+
+    @classmethod
+    def usable_for(cls, *, listing, buyer, quantity):
+        """Offre dont `buyer` peut profiter maintenant : acceptée, non expirée, pour cette
+        quantité, et jamais utilisée (une offre ne sert qu'à une commande, même annulée).
+        """
+        return cls.objects.filter(
+            listing=listing,
+            buyer=buyer,
+            quantity=quantity,
+            status="accepted",
+            expires_at__gt=timezone.now(),
+            order__isnull=True,
+        ).first()
 
 
 class ListingFavorite(models.Model):

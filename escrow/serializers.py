@@ -1,12 +1,17 @@
 from decimal import Decimal
 from decimal import ROUND_CEILING
 
+from django.db import transaction
 from rest_framework import serializers
 
+from .models import Dispute
 from .models import Order
-from .services.providers import active_provider_supports_hosted_page
 from .models import PaymentTransaction
+from .services.order_lifecycle import OrderLifecycleService
+from .services.providers import active_provider_supports_hosted_page
+from common.images.validators import ImageFileValidator
 from logistics.geo import haversine_km
+from marketplace import stock
 from marketplace.models import Offer
 
 # Barème de livraison calculé côté serveur — jamais fourni par le client (voir
@@ -17,6 +22,10 @@ from marketplace.models import Offer
 SHIPPING_BASE_FEE = Decimal("500")
 SHIPPING_FEE_PER_KM = Decimal("100")
 SERVICE_FEE_RATE = Decimal("0.03")
+# Au-delà, le total ne tient plus dans les colonnes `max_digits=12, decimal_places=2`.
+MAX_ORDER_TOTAL = Decimal("9999999999")
+
+MAX_DISPUTE_IMAGES = 5
 
 
 def round_up_xaf(amount):
@@ -25,6 +34,45 @@ def round_up_xaf(amount):
     jamais de centimes. Les montants envoyés aux fournisseurs sont ensuite garantis entiers
     (`escrow.services.providers.to_xaf_units`)."""
     return Decimal(amount).quantize(Decimal("1"), rounding=ROUND_CEILING)
+
+
+class DisputeSerializer(serializers.ModelSerializer):
+    """Vue de l'acheteur et du vendeur. L'identité du membre du staff n'est pas exposée."""
+
+    images = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Dispute
+        fields = [
+            "id",
+            "reason",
+            "description",
+            "images",
+            "decision",
+            "resolution_note",
+            "resolved_at",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+    def get_images(self, obj) -> list[str]:
+        """URL signées, à durée courte."""
+        request = self.context.get("request")
+        urls = [item.image.url for item in obj.images.all()]
+        return [request.build_absolute_uri(url) for url in urls] if request else urls
+
+
+class DisputeCreateSerializer(serializers.Serializer):
+    reason = serializers.ChoiceField(choices=Dispute.Reason.choices)
+    description = serializers.CharField(max_length=2000)
+    images = serializers.ListField(
+        child=serializers.FileField(
+            validators=[ImageFileValidator(max_bytes=5 * 1024 * 1024)]
+        ),
+        max_length=MAX_DISPUTE_IMAGES,
+        required=False,
+        default=list,
+    )
 
 
 class OrderSerializer(serializers.ModelSerializer):
@@ -38,11 +86,19 @@ class OrderSerializer(serializers.ModelSerializer):
     listing_image = serializers.SerializerMethodField()
     seller = serializers.ReadOnlyField(source="listing.seller_id")
     seller_name = serializers.ReadOnlyField(source="listing.seller.first_name")
+    unit_price = serializers.DecimalField(
+        max_digits=12, decimal_places=2, read_only=True
+    )
+    dispute = DisputeSerializer(read_only=True, allow_null=True, default=None)
 
     class Meta:
         model = Order
-        fields = "__all__"
-        read_only_fields = [field.name for field in Order._meta.concrete_fields]
+        exclude = ["holds_stock"]
+        read_only_fields = [
+            field.name
+            for field in Order._meta.concrete_fields
+            if field.name != "holds_stock"
+        ]
 
     def get_listing_image(self, obj):
         image = (
@@ -58,8 +114,8 @@ class OrderSerializer(serializers.ModelSerializer):
 
 class OrderCreateSerializer(serializers.ModelSerializer):
     """
-    Création d'une commande par l'acheteur. Seuls l'annonce et le point de livraison sont
-    lus depuis l'entrée ; ils ne sont plus modifiables ensuite (SPEC-04, décision 1 :
+    Création d'une commande par l'acheteur. Seuls l'annonce, la quantité et le point de
+    livraison sont lus depuis l'entrée ; ils ne sont plus modifiables ensuite (SPEC-04, décision 1 :
     changer de destination = annuler et recréer). Tous les montants, l'acheteur, le statut
     et l'offre sont fixés côté serveur. La réponse reprend la forme de `OrderSerializer`.
     """
@@ -68,10 +124,12 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         model = Order
         fields = [
             "listing",
+            "quantity",
             "destination_latitude",
             "destination_longitude",
             "destination_label",
         ]
+        extra_kwargs = {"quantity": {"min_value": 1}}
 
     def to_representation(self, instance):
         return OrderSerializer(instance, context=self.context).data
@@ -84,25 +142,22 @@ class OrderCreateSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 "Vous ne pouvez pas acheter votre propre article."
             )
-        if listing.status != "active":
-            raise serializers.ValidationError("Cet article n'est plus disponible.")
-        price, _ = self._resolve_price(listing)
+        return data
+
+    def _resolve_unit_price(self, listing, quantity):
+        """Prix unitaire retenu et offre associée : une offre acceptée, encore valable et
+        jamais utilisée (marketplace.Offer) prime sur le prix catalogue."""
+        offer = Offer.usable_for(
+            listing=listing, buyer=self.context["request"].user, quantity=quantity
+        )
+        price = Decimal(offer.proposed_price if offer else listing.price)
         if price != price.to_integral_value():
             # Le XAF n'a pas de sous-unité (SPEC-03, R-28) : une commande à 1000,50 ne
             # pourrait jamais être payée (`to_xaf_units` refuse les centimes).
             raise serializers.ValidationError(
                 "Le prix de l'article doit être un montant entier en FCFA."
             )
-        return data
-
-    def _resolve_price(self, listing):
-        """Prix retenu et offre associée : une négociation acceptée (marketplace.Offer)
-        prime sur le prix catalogue."""
-        accepted_offer = Offer.objects.filter(
-            listing=listing, buyer=self.context["request"].user, status="accepted"
-        ).first()
-        price = accepted_offer.proposed_price if accepted_offer else listing.price
-        return Decimal(price), accepted_offer
+        return price, offer
 
     def _compute_shipping_fee(self, listing, validated_data):
         # Distance vendeur → point de livraison. Si l'une des coordonnées manque
@@ -122,26 +177,45 @@ class OrderCreateSerializer(serializers.ModelSerializer):
         fee = SHIPPING_BASE_FEE + SHIPPING_FEE_PER_KM * Decimal(str(distance_km))
         return round_up_xaf(fee)
 
+    @transaction.atomic
     def create(self, validated_data):
-        listing = validated_data["listing"]
-        buyer = self.context["request"].user
-        price, accepted_offer = self._resolve_price(listing)
+        quantity = validated_data.pop("quantity", 1)
+        # Verrou avant toute lecture du prix, du stock et de l'offre : l'annonce a pu
+        # changer depuis la validation, et deux acheteurs peuvent viser la dernière unité.
+        listing = stock.lock_listing(validated_data.pop("listing").pk)
+        unit_price, accepted_offer = self._resolve_unit_price(listing, quantity)
+        price = unit_price * quantity
 
         service_fee = round_up_xaf(price * SERVICE_FEE_RATE)
         # `shipping_fee` n'est pas un champ d'entrée : recalculé côté serveur, jamais lu
-        # depuis l'entrée client (voir `Meta.fields`).
+        # depuis l'entrée client (voir `Meta.fields`). Un trajet, quelle que soit la quantité.
         shipping_fee = self._compute_shipping_fee(listing, validated_data)
         total = price + service_fee + shipping_fee
 
-        return Order.objects.create(
-            **validated_data,
-            buyer=buyer,
-            offer=accepted_offer,
-            item_price=price,
-            service_fee=service_fee,
-            shipping_fee=shipping_fee,
-            total_amount=total
-        )
+        if total > MAX_ORDER_TOTAL:
+            raise serializers.ValidationError(
+                "Le montant de la commande est trop élevé."
+            )
+
+        try:
+            return OrderLifecycleService.place(
+                listing=listing,
+                quantity=quantity,
+                buyer=self.context["request"].user,
+                offer=accepted_offer,
+                item_price=price,
+                service_fee=service_fee,
+                shipping_fee=shipping_fee,
+                total_amount=total,
+                **validated_data,
+            )
+        except stock.OutOfStock as exc:
+            message = (
+                f"Il ne reste que {exc.available} exemplaire(s) de cet article."
+                if exc.available
+                else "Cet article n'est plus disponible."
+            )
+            raise serializers.ValidationError(message) from None
 
 
 class InitiatePaymentSerializer(serializers.Serializer):

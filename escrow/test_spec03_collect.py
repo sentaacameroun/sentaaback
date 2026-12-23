@@ -679,6 +679,7 @@ class OrderAmountsRoundingTests(_OrderFixtures, APITestCase):
             buyer=self.buyer,
             proposed_price=Decimal("900.25"),
             status="accepted",
+            expires_at=timezone.now() + timedelta(hours=1),
             last_offered_by=self.seller,
         )
 

@@ -159,11 +159,33 @@ CELERY_BEAT_SCHEDULE = {
     },
     "check-pending-escrow-payments": {
         "task": "notifications.tasks.check_pending_escrow_payments",
+        "schedule": crontab(minute="*/5"),
+    },
+    "check-pending-shipments": {
+        "task": "notifications.tasks.check_pending_shipments",
         "schedule": crontab(minute=0),  # toutes les heures
     },
     "check-pending-reception-confirmations": {
         "task": "notifications.tasks.check_pending_reception_confirmations",
-        "schedule": crontab(hour=7, minute=0),  # 1x/jour, ~8h WAT (TIME_ZONE=UTC)
+        "schedule": crontab(minute=0),
+    },
+    # Échéances des commandes (SPEC-01) : chaque commande porte la sienne
+    # (`Order.deadline_at`), la cadence ne fait que borner le retard.
+    "expire-unpaid-orders": {
+        "task": "escrow.tasks.expire_unpaid_orders",
+        "schedule": crontab(minute="*/2"),
+    },
+    "refund-unshipped-orders": {
+        "task": "escrow.tasks.refund_unshipped_orders",
+        "schedule": crontab(minute="*/10"),
+    },
+    "check-overdue-deliveries": {
+        "task": "escrow.tasks.check_overdue_deliveries",
+        "schedule": crontab(minute="*/10"),
+    },
+    "auto-release-delivered-orders": {
+        "task": "escrow.tasks.auto_release_delivered_orders",
+        "schedule": crontab(minute="*/10"),
     },
     "check-pending-job-applications": {
         "task": "notifications.tasks.check_pending_job_applications",
@@ -191,9 +213,20 @@ CELERY_BEAT_SCHEDULE = {
     },
 }
 
+# Délais du cycle de vie d'une commande (SPEC-01, décision 3). Appliqués à chaque transition
+# (escrow/services/order_lifecycle.py) : un changement ne touche que les transitions à venir.
+# Les rappels partent à mi-délai (notifications/tasks.py).
+ORDER_PAYMENT_MINUTES = int(os.getenv("ORDER_PAYMENT_MINUTES", "30"))
+ORDER_SHIPPING_HOURS = int(os.getenv("ORDER_SHIPPING_HOURS", "72"))
+ORDER_RECEPTION_HOURS = int(os.getenv("ORDER_RECEPTION_HOURS", "72"))
+# Commande expédiée sans livraison confirmée : alerte au staff, pas d'action automatique.
+ORDER_DELIVERY_ALERT_HOURS = int(os.getenv("ORDER_DELIVERY_ALERT_HOURS", "72"))
+# Échecs de livraison avant remboursement (décision 7 : une réassignation, donc 2).
+DELIVERY_MAX_FAILURES = int(os.getenv("DELIVERY_MAX_FAILURES", "2"))
+# Validité d'une offre de prix acceptée (décision 8).
+OFFER_VALIDITY_HOURS = int(os.getenv("OFFER_VALIDITY_HOURS", "24"))
+
 # Seuils des rappels (notifications/tasks.py), ajustables sans redéploiement de code.
-ESCROW_PENDING_REMINDER_HOURS = int(os.getenv("ESCROW_PENDING_REMINDER_HOURS", "24"))
-RECEPTION_REMINDER_DAYS = int(os.getenv("RECEPTION_REMINDER_DAYS", "3"))
 APPLICATION_REMINDER_DAYS = int(os.getenv("APPLICATION_REMINDER_DAYS", "5"))
 
 # Reversements (escrow/services/payouts.py) : délai sans confirmation du fournisseur avant

@@ -9,7 +9,7 @@ logger = logging.getLogger(__name__)
 
 def on_order_paid(order):
     """
-    Called once escrow confirms a collect payment (Order.status -> paid_escrow).
+    Called by OrderLifecycleService.mark_paid (Order.status -> paid_escrow).
     Delivery auto-creation is wired in by the logistics app.
 
     Appelée dans la transaction qui crédite le paiement : seules des écritures en base y ont

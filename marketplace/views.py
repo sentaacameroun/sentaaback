@@ -27,6 +27,9 @@ from marketplace.serializers import CategorySerializer
 from marketplace.serializers import ListingSerializer
 from marketplace.serializers import OfferRespondSerializer
 from marketplace.serializers import OfferSerializer
+from marketplace.serializers import StockChangeSerializer
+from marketplace.stock import adjust_units
+from marketplace.stock import OutOfStock
 from notifications.tasks import send_push_notification_task
 
 logger = logging.getLogger(__name__)
@@ -59,11 +62,10 @@ class CategoryViewSet(viewsets.ReadOnlyModelViewSet):
 
 
 class ListingViewSet(viewsets.ModelViewSet):
-    queryset = (
-        Listing.objects.filter(status="active")
-        .select_related("seller", "category", "company")
-        .prefetch_related("images")
-    )
+    _listings = Listing.objects.select_related(
+        "seller", "category", "company"
+    ).prefetch_related("images")
+    queryset = _listings.filter(status="active")
     serializer_class = ListingSerializer
     filter_backends = [
         DjangoFilterBackend,
@@ -73,6 +75,25 @@ class ListingViewSet(viewsets.ModelViewSet):
     filterset_fields = ["category", "city", "is_promoted", "seller"]
     search_fields = ["title", "description"]
     ordering_fields = ["price", "created_at"]
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        user_id = self.request.user.pk
+        own_list = self.action == "list" and (
+            self.request.query_params.get("seller") == str(user_id)
+        )
+        if own_list or self.action in (
+            "retrieve",
+            "update",
+            "partial_update",
+            "stock",
+        ):
+            # Un vendeur retrouve ses annonces épuisées (`?seller=<son id>`), pour les
+            # réapprovisionner. Personne d'autre ne les voit.
+            return queryset | self._listings.filter(
+                status__in=["reserved", "sold"], seller_id=user_id
+            )
+        return queryset
 
     def perform_create(self, serializer):
         # Atomique : si l'upload des images échoue après coup (validation ou panne
@@ -90,8 +111,10 @@ class ListingViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         with transaction.atomic():
-            listing = serializer.save()
-            self._attach_uploaded_images(listing)
+            # Photos d'abord : l'annonce n'est verrouillée qu'après leur envoi, sinon un
+            # réseau lent bloquerait les paiements et commandes de cette annonce.
+            self._attach_uploaded_images(serializer.instance)
+            serializer.save()
 
     def _attach_uploaded_images(self, listing):
         # `images` est en lecture seule sur ListingSerializer (relation inverse imbriquée) :
@@ -164,9 +187,28 @@ class ListingViewSet(viewsets.ModelViewSet):
         # Seul le vendeur propriétaire peut modifier/supprimer son annonce : le défaut
         # global `IsAuthenticated` ne comparait jamais `obj.seller` à l'utilisateur (IDOR).
         # La visibilité en lecture (list/retrieve) et la création restent au défaut global.
-        if self.action in ("update", "partial_update", "destroy"):
+        if self.action in ("update", "partial_update", "destroy", "stock"):
             return [permissions.IsAuthenticated(), IsOwnerSeller()]
         return super().get_permissions()
+
+    @extend_schema(request=StockChangeSerializer, responses=ListingSerializer)
+    @action(detail=True, methods=["post"])
+    def stock(self, request, pk=None):
+        """Le vendeur ajoute ou retire des unités de son annonce."""
+        listing = self.get_object()
+        serializer = StockChangeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            with transaction.atomic():
+                adjust_units(listing.pk, serializer.validated_data["change"])
+        except OutOfStock as exc:
+            return Response(
+                {
+                    "error": f"Il ne reste que {exc.available} exemplaire(s) disponible(s)."
+                },
+                status=400,
+            )
+        return Response(self.get_serializer(self.get_object()).data)
 
     @action(detail=True, methods=["post"])
     def toggle_favorite(self, request, pk=None):
@@ -259,7 +301,10 @@ class OfferViewSet(
             offer.proposed_price = serializer.validated_data["proposed_price"]
             offer.last_offered_by = user
 
-        offer.status = new_status
+        if new_status == "accepted":
+            offer.mark_accepted()
+        else:
+            offer.status = new_status
         offer.save()
 
         # La partie qui répond n'est jamais celle qu'on notifie — on prévient l'autre partie

@@ -4,4 +4,7 @@
 Votre commande "{{ order.listing.title }}" a été livrée. Confirmez la réception dans
 l'application dès que possible, afin que les fonds soient libérés au vendeur.
 
+Un problème avec l'article ? Ouvrez un litige depuis la commande. Sans retour de votre part,
+le vendeur sera payé automatiquement le {{ order.deadline_at|date:"d/m/Y à H:i" }} (UTC).
+
 — L'équipe Senta'a{% endblock %}

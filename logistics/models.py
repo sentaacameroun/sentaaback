@@ -14,6 +14,8 @@ class Delivery(models.Model):
         ("in_transit", "En cours de livraison"),
         ("delivered", "Livrée"),
         ("failed", "Échouée"),
+        # Commande remboursée avant que la course n'aboutisse (SPEC-01).
+        ("cancelled", "Annulée"),
     )
 
     order = models.OneToOneField(
@@ -26,6 +28,16 @@ class Delivery(models.Model):
         blank=True,
         limit_choices_to={"is_courier": True},
     )
+    # Une course échouée est reproposée à d'autres coursiers (SPEC-01, R-09) : dernier
+    # coursier à avoir échoué (il a peut-être encore le colis) et nombre d'échecs.
+    previous_courier = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="failed_deliveries",
+    )
+    failed_attempts = models.PositiveSmallIntegerField(default=0)
     tracking_number = models.CharField(max_length=100, unique=True, blank=True)
     status = models.CharField(
         max_length=20,
@@ -73,8 +85,12 @@ class Delivery(models.Model):
         if not self.tracking_number:
             self.tracking_number = f"SENTAA-{uuid.uuid4().hex[:10].upper()}"
         if not self.confirmation_code:
-            self.confirmation_code = f"{secrets.randbelow(1_000_000):06d}"
+            self.confirmation_code = self.new_confirmation_code()
         super().save(*args, **kwargs)
+
+    @staticmethod
+    def new_confirmation_code():
+        return f"{secrets.randbelow(1_000_000):06d}"
 
     def __str__(self):
         courier_name = self.courier.first_name if self.courier else "Unassigned"
