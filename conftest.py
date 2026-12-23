@@ -27,6 +27,20 @@ def _isolate_media_root(settings, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_private_storage(settings, tmp_path):
+    """Stockage privé des CV (SPEC-06) : repli local dans un tmp par test.
+
+    Force le backend local même si le `.env` du développeur renseigne un vrai bucket : la
+    suite ne doit jamais écrire dans le vrai bucket R2.
+    """
+    settings.PRIVATE_MEDIA_ROOT = str(tmp_path / "private_media")
+    settings.STORAGES = {
+        **settings.STORAGES,
+        "private": {"BACKEND": "jobs.storage.PrivateFileSystemStorage"},
+    }
+
+
+@pytest.fixture(autouse=True)
 def _isolate_cloudinary_config():
     """Empêche un test de laisser fuiter son `cloudinary.config()` global vers les suivants.
 

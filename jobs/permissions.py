@@ -38,6 +38,18 @@ class IsApplicationRecruiter(permissions.BasePermission):
         )
 
 
+class IsApplicantOrApplicationRecruiter(permissions.BasePermission):
+    """Accès au CV d'une candidature : le candidat lui-même ou le recruteur de l'offre."""
+
+    def has_object_permission(self, request, view, obj):
+        user = request.user
+        return bool(
+            user
+            and user.is_authenticated
+            and user.id in (obj.applicant_id, obj.job.recruiter_id)
+        )
+
+
 class IsOwnerRecruiter(permissions.BasePermission):
     """
     Update/destroy d'une offre : jusqu'ici `IsRecruiter` ne vérifiait que

@@ -2,7 +2,6 @@
 
 from decimal import Decimal
 
-from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth.models import Permission
 from django.core.cache import cache
@@ -12,7 +11,7 @@ from django.urls import reverse
 from back_sentaa.admin_ui import SIDEBAR_GROUPS
 from back_sentaa.dashboard import format_money
 from escrow.models import Order
-from escrow.models import PaymentTransaction
+from escrow.models import Payout
 from jobs.models import JobApplication
 from jobs.models import JobOffer
 from logistics.models import Delivery
@@ -67,13 +66,13 @@ class AdminTestData(TestCase):
                 ("refunded", "600000"),
             )
         }
-        cls.transaction = PaymentTransaction.objects.create(
+        cls.payout = Payout.objects.create(
             order=cls.orders["completed"],
-            transaction_type="withdraw",
+            kind="seller",
+            beneficiary=cls.superuser,
             amount=Decimal("500000"),
-            channel="mtn",
-            status="pending",
-            reconciliation_attempts=settings.PAYOUT_RECONCILIATION_MAX_ATTEMPTS,
+            idempotency_key=f"release:{cls.orders['completed'].id}",
+            status="failed",
         )
         cls.delivery = Delivery.objects.create(order=cls.orders["shipped"])
         cls.job = JobOffer.objects.create(
@@ -250,7 +249,7 @@ class AdminScreensTests(AdminTestData):
             self.listing,
             self.category,
             self.orders["pending"],
-            self.transaction,
+            self.payout,
             self.delivery,
             self.job,
             self.application,

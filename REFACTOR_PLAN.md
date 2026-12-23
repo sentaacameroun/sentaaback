@@ -420,15 +420,17 @@ questions seul — elles doivent être posées explicitement au développeur.
 1. ~~Paiement multi-fournisseurs~~ — tranché en PR 4 (code mort supprimé), **rouvert et
    implémenté en PR 7** (KPay intégrateur principal, NotchPay secondaire, sélection via
    `PAYMENT_PROVIDER`) suite à un problème de fiabilité des webhooks NotchPay en prod.
+   **2026-12-04 : KPay désactivé** (tarifs trop élevés), code conservé, NotchPay redevient
+   le fournisseur actif par défaut — voir SPEC-03 ci-dessous.
 2. ~~Clôture de commande~~ — **tranché en PR 3** (deux endpoints, un seul
    chemin de libération des fonds).
 3. ~~`shipping_fee`~~ — **tranché en PR 1** (calcul serveur).
 4. **Litiges/remboursements** (`disputed`/`refunded`) : besoin réel à
    implémenter, ou statuts à retirer du modèle ? — reste ouvert, bloque toute
    PR future sur ce sujet tant que non tranché.
-5. **Stockage des CV en production** : S3 est-il réellement configuré avec
-   des URLs signées ? — reste ouvert, à vérifier en dehors du code (config
-   d'environnement réelle).
+5. ~~**Stockage des CV en production**~~ — **tranché (SPEC-06 lot 1, 2026-12-08)** :
+   aucun S3 n'était configuré ; les CV passent sur un bucket privé Cloudflare R2 avec URL
+   signée de 5 min.
 
 ## Dette mineure non planifiée (audit MINEUR restants)
 À rescoper en PR7 "fiabilité" si jugé utile, ou traiter au fil de l'eau :
@@ -485,6 +487,98 @@ Constats faits pendant la refonte (antérieurs à celle-ci) :
 - [ ] Libellés en anglais dans l'admin : champs de modèles sans `verbose_name` (migrations
       nécessaires) et quelques textes d'Unfold, livré sans traduction.
 
+## Hors plan — NotchPay en mode push (branche `feat/notchpay-push-mode`)
+Décision du développeur (2026-12-10) : NotchPay remplace KPay et fonctionne **uniquement en mode
+push** (invite sur le téléphone), jamais en page hébergée. Référence : le skill
+`.claude/skills/notchpay-integration` (constats vérifiés en sandbox le 10 décembre 2026).
+
+- [x] Code (2026-12-10). `DEBUG=False pytest` : 386 passed (30 nouveaux dans
+  `escrow/test_notchpay_push.py`) ; `ruff` propre.
+  - Encaissement en deux appels (`POST /payments`, puis `POST /payments/{trx}` avec le canal
+    `cm.mtn`/`cm.orange`) ; `phone_number` et `channel` deviennent obligatoires tant que le
+    fournisseur actif n'a pas de page hébergée (KPay, éteint, la garde).
+  - Authentification alignée sur le skill : clé publique dans `Authorization` sur tout appel,
+    clé privée dans `X-Grant` pour `/transfers`. Avant, la clé privée partait dans
+    `Authorization` et le bénéficiaire au format `recipient` : **confirmé en sandbox** :
+    ces reversements ne pouvaient pas aboutir.
+  - Transfert au format du skill (`channel`, `beneficiary{phone,name}`, `description`
+    obligatoire) et envoi de notre clé d'idempotence comme `reference` : NotchPay refuse une
+    référence déjà utilisée, ce qui règle côté fournisseur le point « à vérifier » de SPEC-02.
+  - 422 du fournisseur (numéro invalide, ou d'un autre opérateur) ⇒ `400` côté API avec slot
+    libéré, au lieu d'un `502` ; statut `expired` traité comme un échec.
+- Revue `escrow-reviewer`, 1re passe : **changements demandés**, corrigés :
+  - **B1 — paiement encaissé mais jamais crédité.** Si le 2e appel (qui déclenche l'invite)
+    expire ou renvoie un 5xx, l'invite a pu partir. Le créneau était libéré sans garder le
+    `trx` : l'acheteur validait, NotchPay encaissait, et ni le webhook ni la réconciliation ne
+    retrouvaient le paiement. Désormais la ligne reste `pending` avec son `trx`
+    (`charge_call_ambiguous`), l'appel répond 409, la réconciliation tranche ; une invite
+    jamais partie expire chez NotchPay (`expired`, échec). Un 422 libère toujours le créneau.
+  - **B2 — reversement rejeté (422).** Aucun double paiement possible (la référence envoyée
+    ne sert qu'une fois). La ligne `failed` garde le détail du refus
+    (`raw_response.error = payout_rejected`), clé non consommée, relances bornées à 5.
+- Revue `escrow-reviewer`, 2e passe : **APPROUVÉ** (2026-12-10). Trois réserves non bloquantes :
+  - **R1 — session « fantôme ».** Si le 5xx du 2e appel survient alors que l'invite n'est jamais
+    partie, la commande reste bloquée sur cette session tant que NotchPay ne la passe pas en
+    `expired`. Le délai d'expiration n'est pas documenté : **à confirmer en sandbox**.
+  - **R2** : levée, voir « Vérifié en sandbox » plus bas (restent R1 et les webhooks réels).
+  - **R3** : pas de test concurrent sur le push (dette mineure), voir plus bas.
+- À traiter dans **SPEC-02**, relevé par la revue :
+  - [ ] **B2, reste** : si l'appel d'un transfert a abouti chez NotchPay mais que la réponse
+    est perdue, la relance reçoit un 422 « référence déjà utilisée » : le transfert existe
+    mais reste `failed` localement, sans `trf.…`, jamais rattaché. Il faut l'état `submitted`
+    de la spec et un moyen de retrouver le transfert (le skill ne documente pas de recherche
+    par `merchant_reference`). Vérifié en sandbox : un 422 de validation ne consomme pas la
+    référence.
+  - [ ] **B3 — canal de reversement.** Le reversement part sur le canal de la collecte de
+    l'acheteur avec le numéro du vendeur ou du coursier : acheteur MTN et vendeur Orange ⇒
+    `cm.mtn` avec un numéro Orange ⇒ 422 « Invalid CM Mobile Money », rejoué à l'identique
+    jusqu'à la borne. Les paiements entre opérateurs différents sont courants : c'est
+    bloquant avant la production. Corrigé par le compte de paiement du bénéficiaire
+    (décisions 1 et 2 de SPEC-02), ou à défaut par l'essai du canal suivant où `payout = 1` (sûr : un 422 de validation ne
+    consomme pas la référence, vérifié en sandbox).
+  - Aucun test concurrent ajouté sur le push : la contrainte unique « une collecte `pending`
+    par commande » et la reprise de session (testée) l'assurent.
+- **Vérifié en sandbox** (2026-12-10, clés de test valides ; scripts jetables hors dépôt, clés
+  lues dans l'environnement) :
+  - Le vrai `NotchPayClient` de bout en bout : push MTN et Orange (`complete` ⇒ `successful`),
+    numéros d'échec `…002` et `…004` ⇒ `failed`, montant et devise relus identiques à ceux
+    envoyés (`transaction.amount`, `transaction.currency` : le contrôle R-27 lit les bons
+    champs), numéro Orange sur le canal MTN ⇒ `PaymentRejectedError`, transfert MTN ⇒
+    `successful`, même référence rejouée ⇒ refusée, transfert Orange ⇒ refusé.
+  - **Ancien code, ne pouvait pas aboutir contre le sandbox** : `GET /payments/{trx}` et
+    `GET /transfers/{trf}` avec la clé privée dans `Authorization` renvoient `401` ; l'ancien
+    format de transfert (`recipient`) donnait `401`, puis `422 « channel required »` même avec
+    `X-Grant`. Donc, avant ce lot, ni la réconciliation des collectes et des reversements ni
+    les reversements eux-mêmes ne fonctionnaient : le webhook était le seul chemin de crédit.
+    Si staging contient des lignes `pending` ou `failed` de cette période, les revoir.
+  - `GET /channels` : MTN `payout = 1`, Orange `payout = 0` (retraits Orange refusés par
+    NotchPay : « The selected channel is invalid »).
+  - Un `422` de validation sur un transfert (numéro d'un autre opérateur) **ne consomme pas la
+    référence** : réessayer sur l'autre canal avec la même clé d'idempotence est sûr.
+  - Sandbox : `fees = []`, `charge = customer`, `amount == amounts.total`.
+- Reste **non vérifié** : le délai d'expiration d'une invite jamais partie (R1), les webhooks
+  réels (signature `hsk_…`, format, événements `transfer.*`), les frais et `charge` en
+  production, `/channels` en live.
+- Écarts du skill **non traités dans ce lot** :
+  - [ ] **Orange en maintenance pour les retraits** (`payout=0` dans `/channels`, décembre
+    2026) : un vendeur ou un coursier Orange ne peut pas être payé aujourd'hui. Lire
+    `GET /channels?country=CM` avant chaque encaissement et retrait (cache de quelques
+    minutes), et renvoyer une erreur listant les opérateurs disponibles. Pèse sur les
+    décisions 2 et 3 de SPEC-02.
+  - [ ] **Vérification active** : le webhook NotchPay n'arrive qu'une fois sur cinq. Il faut une
+    consultation programmée après chaque invite (15 s, 30 s, 1, 2, 3, 5, 10, 20, 30 min), un
+    balayage toutes les 10 min, et un endpoint « J'ai payé » limité en débit. Aujourd'hui, la
+    réconciliation ne reprend une collecte qu'après 30 minutes.
+  - [ ] Webhook : alerte critique sur `transfer.reversed` (aucune écriture automatique),
+    montant à lire dans `data.amount` et non `data.amounts.total`.
+  - [ ] Frais de retrait à la charge du marchand, en plus du montant (le solde NotchPay est
+    débité de `amount + fee`) : à intégrer au calcul de marge de SPEC-07, et solde à
+    surveiller (`GET /balance`).
+  - Le secret de signature du webhook s'appelle `NOTCHPAY_WEBHOOK_HASH` ici et
+    `NOTCHPAY_HASH_KEY` dans le skill : c'est la même clé `hsk_…`, nom conservé.
+- ⚠️ `.env` local du développeur : `PAYMENT_PROVIDER=kpay` y est encore, ce qui fait échouer
+  `manage.py` (`escrow.E001`). Mettre `notchpay` ou supprimer la ligne.
+
 ## Revue backend de décembre 2026 — specs à planifier
 Revue complète en lecture seule de `dev` (`6006eee`) : 85 remarques (`R-01` à `R-85`), dont
 15 P0, consignées dans `docs/REVUE_BACKEND_2026-12.md` et traitées par 9 specs dans
@@ -495,7 +589,183 @@ ici.
 
 - [ ] SPEC-01 — Cycle de vie de la commande et sorties d'escrow (P0, décisions produit requises)
 - [ ] SPEC-02 — Reversements fiables (P0)
+  - Décisions tranchées par le développeur (2026-12-22) :
+    - Décision 1 (compte de paiement) : numéro **distinct** du numéro de connexion, vérifié
+      par un code SMS envoyé dessus.
+    - Décision 2 (opérateur) : **déclaré** par l'utilisateur, pas déduit du préfixe.
+    - Décision 3 (sans compte) : **seul le reversement est bloqué**, fonds conservés, reprise
+      dès la vérification d'un compte.
+    - Décision 4 (relance) : **automatique et bornée**, seulement après un échec confirmé, avec
+      une nouvelle référence par essai (`release:{order}:attempt:{n}`) ; ensuite, manuelle.
+    - Décision 5 (alertes) : **Sentry** (logs `ERROR`).
+    - Opérateur fermé aux retraits (Orange en décembre 2026) : reversement **mis en attente**
+      et envoyé à la réouverture, pas `failed`.
+  - [ ] Implémentation (branche `feat/spec-02-payouts`, 2026-12-22).
+    - Modèle `Payout` créé dans la transaction de clôture ou de livraison ; exécution par
+      `escrow.tasks.execute_payout`, seul chemin vers `initialize_transfer` ; filet
+      `reconcile_pending_payouts` toutes les 5 min. Une `PaymentTransaction` par tentative,
+      une seule vivante par reversement (`unique_live_transaction_per_payout`).
+    - Issue inconnue (timeout, 5xx, 409, « reference already taken », crash) : reste
+      `submitted`, alerte, jamais renvoyée automatiquement. Un 422 sur les données (numéro
+      refusé) passe directement `failed` : renvoyer la même demande ne servirait à rien.
+    - Admin « Reversements » : relancer, déclarer « jamais envoyé » ou rattacher un transfert
+      (`trf.…`, contrôlé chez NotchPay). Permission dédiée `escrow.relaunch_payout`.
+    - API : `/api/me/payout-accounts/` (GET, POST), `{id}/verify/`, `{id}/request-otp/`,
+      `{id}/set-default/`. Codes isolés de ceux de la connexion.
+    - Migration `0014` : reprend l'historique sans rien rejouer. Les reversements échoués ou
+      sans trace arrivent en `failed` et `uncertain` : relance impossible sans attester un
+      contrôle chez NotchPay.
+    - Revue `escrow-reviewer`, 1re passe : **changements demandés**, corrigés : B1 et B2
+      (reversement historique renvoyé seul, ou relancé sans contrôle), B3 (`submitted` avec
+      référence sans issue, `reversed` ignoré), M1 à M3, m1, m3, m5.
+    - Revue `escrow-reviewer`, 2e passe : **APPROUVÉ** (2026-12-22), aucun point bloquant.
+      Réserves corrigées ensuite : N1 (clore un échec incertain qui a en fait été payé), N2
+      (NotchPay réinterrogé avant une relance attestée), N3 à N5, N7, N8. N6 : les lignes
+      `pending` d'un double reversement historique ne sont plus vérifiées, relever les
+      `WARNING` « Reprise : … » de la migration.
+    - Non traité : m2 (contrôle NotchPay fait dans la transaction de la page admin, sans
+      verrou de ligne) ; m4 (après un numéro refusé, le bénéficiaire est prévenu mais c'est le
+      staff qui relance).
+    - Push : « Paiement reçu » n'est envoyé qu'une fois le virement confirmé (avant : dès la
+      clôture) ; à la clôture, le vendeur reçoit « Vente confirmée ».
+    - Fichiers hors de la liste de la spec, nécessaires : `back_sentaa/dashboard.py` et
+      `admin_ui.py` (écran et compteur des reversements), `users/services/otpservice.py`,
+      `users/permissions.py`, `users/admin.py`, `.env.example`.
+    - `PAYOUT_RECONCILIATION_MINUTES` disparaît, remplacé par `PAYOUT_STUCK_ALERT_MINUTES`
+      (120).
+    - [ ] Avant le déploiement : `SMS_BACKEND=twilio` et clés Twilio (sinon aucun code n'est
+      reçu et aucun compte ne peut être vérifié) ; écran « compte de paiement » dans l'app.
+    - [ ] Pendant le déploiement : arrêter `celery_worker` et `celery_beat` avant la
+      migration (l'ancien code pourrait relancer un virement pendant la reprise), puis donner
+      `view_payout` (et `relaunch_payout` aux personnes habilitées) aux groupes staff.
+    - [ ] À vérifier en sandbox : format réel de `GET /channels` (la doc publique et le skill
+      divergent ; lecture tolérante) et présence de `merchant_reference` et `amount` dans
+      `GET /transfers/{trf}` (sans `amount`, aucun rattachement manuel n'est possible).
+  - Hors scope, relevé pendant l'implémentation :
+    - Webhooks `transfer.*` toujours ignorés (`escrow/views.py`) : ils permettraient de
+      rattacher seuls un transfert dont la réponse est perdue, et d'alerter sur
+      `transfer.reversed`.
+    - Le remboursement (`kind = refund`) n'est pas créé : à ajouter avec SPEC-01, sa
+      destination étant le moyen de paiement de l'acheteur et non un `PayoutAccount`.
 - [ ] SPEC-03 — Encaissement et webhooks (P0)
+  - Décisions tranchées par le développeur (2026-12-04) :
+    - Décision 1 (écart de montant, R-27) : montant **supérieur** ⇒ commande créditée,
+      erreur loggée (Sentry) pour rembourser l'excédent à la main ; montant **inférieur**,
+      autre devise ou montant absent de la réponse fournisseur ⇒ collecte `failed`, pas de
+      crédit, erreur loggée pour remboursement manuel. Contrôle actif par défaut
+      (`COLLECT_AMOUNT_CHECK=enforce`), `log` disponible sans redéploiement.
+    - Décision 2 (arrondi XAF, R-28) : `service_fee` et `shipping_fee` arrondis à l'**entier
+      supérieur**.
+    - Décision 3 (rodage du contrôle de montant) : la spec recommandait une semaine en mode
+      « log seulement ». Le développeur a choisi le **blocage dès le départ**
+      (`COLLECT_AMOUNT_CHECK=enforce`), la prod n'étant pas lancée. Contrepartie : un mauvais
+      nom de champ refuserait tous les paiements, et l'acheteur pourrait repayer. À
+      vérifier sur staging par un vrai paiement sandbox NotchPay **avant l'ouverture**
+      (commande `paid_escrow`, aucune ligne `raw_response__has_key="amount_mismatch"`).
+  - [ ] Lot 1 — R-23 à R-28 (branche `feat/spec-03-lot1-collect`).
+    - [x] Code (2026-12-04). `pytest` en `DEBUG=False` (comme la CI) : 316 passed, dont 36
+      nouveaux dans `escrow/test_spec03_collect.py` (34 échouent sans le correctif, les 2
+      autres sont des non-régressions) ; `ruff` et `black` propres ; aucune migration.
+      - R-23 : fournisseur injoignable pendant la revérification d'une collecte périmée ⇒
+        ligne laissée `pending`, `initiate_payment` répond 409 sans ouvrir de 2e session ; la
+        réconciliation tranche.
+      - R-24 : webhook refusé (401) si son secret est vide hors DEBUG ; checks Django
+        `escrow.E001` (fournisseur actif inconnu ou désactivé) et `escrow.E002` (secret
+        webhook du fournisseur actif vide hors DEBUG), joués par `migrate` au démarrage.
+      - R-26 : la `Delivery` est créée dans la transaction du crédit, le dispatch passe
+        après commit par la tâche `logistics.tasks.notify_nearby_couriers_task` (5
+        relances). Push et dispatch en `on_commit(robust=True)` : un broker en panne ne fait
+        plus échouer le webhook.
+      - R-27 : `ProviderResult.amount`/`currency` ; contrôle dans
+        `apply_verified_collect_result` (webhook et réconciliation). Champs NotchPay
+        vérifiés dans sa doc (`transaction.amount`, `transaction.currency`).
+      - R-28 : `to_xaf_units` refuse les centimes au lieu de tronquer ; frais arrondis ;
+        commande refusée (400) si le prix ou l'offre acceptée a des centimes.
+      - R-25 : `location = /api/kpay-webhook/` dans `nginx/nginx.conf`. Filtrage par IP non
+        fait : KPay ne publie pas ses adresses (doc en maintenance).
+      - R-29 non traité (suivi, hors lot 1).
+    - **KPay désactivé** (demande directe du développeur, hors spec) : `KPAY_ENABLED`
+      (défaut `false`), `PAYMENT_PROVIDER` par défaut `notchpay`. Désactivé, KPay n'ouvre
+      plus aucune collecte ni reversement et son webhook répond 404 ; les transactions déjà
+      ouvertes chez lui convergent toujours par la réconciliation. Pour le rallumer :
+      `KPAY_ENABLED=true`, puis `PAYMENT_PROVIDER=kpay`. ⚠️ Avant de le rallumer, vérifier
+      les noms des champs montant/devise de `GET /api/v1/payments/{id}` (supposés
+      `amount`/`currency`, non vérifiés) et passer `COLLECT_AMOUNT_CHECK=log` une semaine.
+    - Fichiers hors de la liste de la spec (signalés) : `escrow/serializers.py` (arrondi à
+      la création, exigé par R-28), `logistics/tasks.py` (nouvelle tâche de dispatch, R-26),
+      `.env.example`, `escrow/tests.py` (tests existants alignés : webhooks signés, montants
+      dans les mocks `verify_payment`, KPay activé explicitement, frais arrondis).
+    - Revue `escrow-reviewer`, 1re passe : un point bloquant (B1, défaut `enforce`), tranché
+      par la décision 3 ci-dessus. Corrigé à sa demande :
+      - montants `NaN`/`Infinity` du fournisseur traités comme absents (sinon la
+        réconciliation plantait en boucle) ;
+      - écart consigné dans `raw_response["amount_mismatch"]` (`kind` = `short`, `excess`,
+        `currency` ou `missing`), pour retrouver les paiements à rembourser par requête ;
+      - log de réconciliation non trompeur sur un refus de montant ;
+      - reversement vendeur/coursier sans fournisseur actif disponible : ligne `failed`
+        reprise par la réconciliation, au lieu d'une exception après clôture de la commande.
+      5 tests ajoutés (41 dans `escrow/test_spec03_collect.py`) ; `DEBUG=False pytest` :
+      321 passed.
+    - [x] Revue `escrow-reviewer`, 2e passe : **APPROUVÉ** (2026-12-04), aucun point
+      bloquant ; ses deux remarques mineures sont appliquées (`kind` distinct pour devise et
+      montant absent, assert `external_ref` sur le test coursier). `DEBUG=False pytest` :
+      321 passed.
+    - [ ] Avant le merge, dans le `.env` de **staging et prod** :
+      - `PAYMENT_PROVIDER=notchpay` (ou supprimer la ligne) et `NOTCHPAY_WEBHOOK_HASH`
+        renseigné. Sinon `migrate` échoue au démarrage (`escrow.E001`/`E002`) et le
+        conteneur `web` ne démarre pas.
+      - Garder `KPAY_API_KEY`/`KPAY_SECRET_KEY` tant que
+        `PaymentTransaction.objects.filter(provider="kpay", status="pending")` n'est pas vide :
+        le webhook KPay répond 404, la réconciliation est leur seule voie de sortie.
+      - Chercher les commandes ou collectes ouvertes avec des centimes (`total_amount`,
+        `item_price - service_fee`, `shipping_fee`) : une collecte tronquée sera refusée
+        (montant inférieur), un reversement avec centimes échouera jusqu'à intervention.
+  - Relevé pendant le lot 1, hors scope :
+    - `back_sentaa/test_operations.py::test_probes_are_not_redirected_to_https` échoue avec
+      un `.env` local en `DEBUG=True` (`SECURE_REDIRECT_EXEMPT` n'est défini que si
+      `DEBUG=False` au chargement des settings) ; vert en CI. **Corrigé (2026-12-08)** :
+      `SECURE_REDIRECT_EXEMPT` sorti du bloc `if not DEBUG` (sans effet tant que
+      `SECURE_SSL_REDIRECT` est faux). `pytest` en `DEBUG=True` : 322 passed.
+    - `marketplace` accepte des prix avec centimes (`Listing.price`,
+      `Offer.proposed_price`) : la commande les refuse désormais, mais la saisie devrait
+      être bloquée dès l'annonce (SPEC-04 lot 2 ou SPEC-09).
+    - Une collecte dont le fournisseur reste durablement injoignable (ex. clés KPay
+      révoquées) bloque l'acheteur en 409 sur cette commande, sans outil d'exploitation pour
+      la débloquer (seul le shell) — à prévoir avec l'action « relancer » de l'admin.
+    - Un paiement refusé pour montant insuffisant libère le slot : l'acheteur peut repayer,
+      le premier encaissement est à rembourser à la main (mécanisme : SPEC-02).
+    - `apply_verified_collect_result` écrit `paid_escrow` sans vérifier
+      `order.status == "pending"` ; non exploitable aujourd'hui grâce à la contrainte d'une
+      seule collecte `pending` par commande (SPEC-01).
+    - Une commande encaissée via KPay sera reversée via NotchPay (fournisseur actif) :
+      prévoir la trésorerie NotchPay en conséquence.
+    - La suite de tests semble envoyer des événements à un vrai DSN Sentry quand le `.env`
+      local en définit un (« Sentry is attempting to send 1 pending events ») : neutraliser
+      `SENTRY_DSN` dans `conftest.py` (SPEC-08).
+  - [x] Lot 2 — R-65, extraction en service (branche `feat/spec-03-lot2-collect-service`).
+    - [x] Code (2026-12-08). `_reserve_collect_slot`, `_resolve_stale_pending` et
+      l'orchestration d'`initiate_payment` déplacés de `escrow/views.py` (496 → 309 lignes)
+      vers `escrow/services/collect.py` : `CollectService.start(order, ...)` renvoie la
+      collecte `pending` ou lève `OrderNotPayable`, `CollectVerificationPending`,
+      `CollectAlreadyInProgress`, `CollectInitializationFailed`, que la vue traduit en
+      400/409/409/502 (messages inchangés). `current_pending_collect(order)` est partagé
+      avec `pending_payment`. Aucun changement de comportement.
+      `DEBUG=False pytest` : 334 passed, dont 12 nouveaux dans
+      `escrow/test_collect_service.py` (service appelé sans vue : course réelle sur la
+      contrainte unique, commande non payable, fournisseur injoignable, désactivé ou en
+      refus, sessions périmées) ; `ruff` et `black` propres ; aucune migration.
+    - Écart au critère « le lot 2 ne modifie aucun test existant » : deux tests de
+      `escrow/tests.py` visaient des chemins internes de la vue
+      (`patch("escrow.views._reserve_collect_slot")`, `assertLogs("escrow.views")`). Seule
+      leur cible passe à `escrow.services.collect` ; aucune assertion modifiée.
+    - [x] Revue `escrow-reviewer` : **APPROUVÉ** (2026-12-08), aucun point bloquant.
+      Remarques mineures appliquées : sous-classe de `CollectError` non mappée ⇒ 502
+      générique au lieu d'un `KeyError` (500) ; 3 branches testées aussi au niveau service.
+      Remarque à reporter dans la PR : 4 messages de log passent du logger `escrow.views` à
+      `escrow.services.collect` (aucun filtre `LOGGING` ne dépend du nom ; vérifier
+      qu'aucune alerte Sentry ne filtre sur `escrow.views`).
+    - R-29 (`initializing: true` tant que `provider_reference` est vide) non traité : c'est
+      un changement de la réponse API, hors d'un lot « sans changement de comportement ».
 - [ ] SPEC-04 — Intégrité et autorisations (P0 lot 1 : retrait de l'update sur `Order`)
   - Décision 1 (destination de livraison, R-05) : **jamais modifiable après création** —
     annuler et recréer la commande (recommandation par défaut de la spec, retenue faute
@@ -519,6 +789,81 @@ ici.
   - [ ] Lot 2 — jobs, chat, marketplace, admin, garde-fou transverse.
 - [ ] SPEC-05 — Authentification et compte (P1)
 - [ ] SPEC-06 — Données personnelles et conformité (P0 lot 1 : CV publics)
+  - Décision 1 (stockage des CV, R-56), tranchée par le développeur (2026-12-08) : **bucket
+    privé compatible S3 + URL signée de 5 min** renvoyée par
+    `GET /job-applications/{id}/cv/` après contrôle d'accès. Fournisseur : **Cloudflare
+    R2** (corrigé par le développeur le 2026-12-08, B2 initialement noté par erreur : R2 est
+    déjà en place pour les sauvegardes de SPEC-08). Même compte R2, mais **bucket dédié aux
+    CV et jeton propre** limité à ce bucket : le jeton du conteneur `web` ne doit pas pouvoir
+    supprimer les sauvegardes. Tout compatible S3 reste utilisable par variables
+    d'environnement.
+  - Question ouverte #5 (R-59) : **aucun S3 configuré** en staging ni en prod ; les CV
+    existants, s'il y en a, sont sur le volume `media` du VPS.
+  - Décisions 2, 3, 4 (lots 2 et 3) : à trancher.
+  - [ ] Lot 1 — R-56, R-59 (branche `feat/spec-06-lot1-private-cv`).
+    - [x] Code (2026-12-08). `DEBUG=False pytest` : 357 passed, dont 23 nouveaux dans
+      `jobs/test_spec06_private_cv.py` (20 échouent sans le correctif, les 3 autres sont des
+      non-régressions) ; `ruff` et `black` propres ; `makemigrations --check` sans
+      changement.
+      - Stockage `STORAGES["private"]` : bucket S3 privé (`PRIVATE_STORAGE_*`), URL
+        présignée de `PRIVATE_FILE_URL_TTL_SECONDS` (300 s). Sans bucket (dev, tests) :
+        `jobs.storage.PrivateFileSystemStorage`, dossier `private_media/` hors de
+        `MEDIA_ROOT`, servi par `/api/private-files/<jeton>/` (jeton signé, même durée).
+        Contrat d'API identique dans les deux cas.
+      - `JobApplication.cv_file` sur ce stockage (migration `0005`, état seulement, aucun
+        changement de schéma).
+      - API : `cv_file` en écriture seule, remplacé dans la représentation par `has_cv`.
+        `GET /api/job-applications/{id}/cv/` (candidat ou recruteur de l'offre, sinon 403 ;
+        anonyme 401 ; sans CV 404) renvoie `{"url", "expires_in"}` en `no-store`. Du JSON
+        plutôt qu'une redirection : le client ne doit pas renvoyer son `Authorization` au
+        bucket. **Changement de contrat pour le frontend** : il ne doit plus lire
+        `cv_file`, mais appeler cet endpoint puis ouvrir `url` sans en-tête d'auth.
+      - Check `jobs.E001` : hors `DEBUG`, `migrate` échoue au démarrage sans bucket privé
+        (le dossier local n'est sur aucun volume ni dans les sauvegardes).
+      - nginx prod et staging : `location ^~ /media/cvs/ { return 404; }`. Vérifié sur un
+        conteneur nginx : 404 sur `/media/cvs/…` (y compris encodé `%63vs` et par `../`),
+        200 sur le reste de `/media/`.
+      - `manage.py migrate_cvs_to_private_storage` (`--dry-run`, `--delete-source`,
+        `--purge-orphans`) : copie idempotente du volume vers le bucket, suppression de
+        l'original seulement si la copie a la même taille.
+      - Vérifié contre un serveur compatible S3 local (`rclone serve s3`) : upload dans le
+        bucket, URL présignée 200, URL non signée refusée, signature altérée 403, pas
+        d'écrasement d'un CV de même nom.
+    - Fichiers hors de la liste de la spec (signalés) : `jobs/storage.py`,
+      `jobs/checks.py`, `jobs/apps.py`, `jobs/permissions.py`, `jobs/urls.py`,
+      `conftest.py` (stockage privé isolé dans un tmp par test, jamais le vrai bucket même
+      si le `.env` local le renseigne), `.env.example`, `.gitignore` (`private_media/`).
+    - [ ] Avant le merge, dans le `.env` de **staging et prod** (sinon `jobs.E001` bloque
+      `migrate` et le conteneur `web` ne démarre pas) :
+      - Bucket R2 **dédié aux CV** (un par environnement, ex. `sentaa-cvs` et
+        `sentaa-cvs-staging`), distinct de celui des sauvegardes, sans accès public ni
+        domaine personnalisé ; jeton API « Object Read & Write » limité à ce bucket.
+        `PRIVATE_STORAGE_ENDPOINT_URL=https://<account-id>.r2.cloudflarestorage.com`,
+        `PRIVATE_STORAGE_REGION_NAME=auto` (défaut). Renseigner `PRIVATE_STORAGE_BUCKET_NAME`, `PRIVATE_STORAGE_ENDPOINT_URL`,
+        `PRIVATE_STORAGE_REGION_NAME`, `PRIVATE_STORAGE_ACCESS_KEY_ID`,
+        `PRIVATE_STORAGE_SECRET_ACCESS_KEY`.
+      - Frontend mis à jour (lecture du CV via `/cv/`), sinon le bouton « Voir le CV »
+        casse.
+    - [ ] Après le déploiement : `docker compose exec web python manage.py
+      migrate_cvs_to_private_storage --dry-run`, puis sans option, puis
+      `--delete-source --purge-orphans` ; vérifier `curl -I
+      https://api.sentaa.net/media/cvs/<un-ancien-cv>` ⇒ 404 (critère 1) et télécharger un
+      CV depuis l'app avec un compte recruteur (critère 2).
+  - Relevé pendant le lot 1, hors scope :
+    - Les CV sur R2 ne sont plus dans l'archive `media` de `pgbackup` (SPEC-08) : leur
+      durabilité repose sur R2 seul. Une copie vers le bucket de sauvegarde
+      (`rclone sync`) est possible si on veut aussi les protéger d'une suppression
+      accidentelle — à décider avec les durées de conservation (décision 2).
+    - Remplacer ou supprimer une candidature (ou supprimer l'offre, en cascade) laisse le
+      CV dans le bucket : aucun nettoyage du fichier. À traiter avec l'anonymisation
+      (lot 2) et la purge selon les durées de conservation (décision 2).
+    - `JobApplicationViewSet` expose `update`/`destroy` sans permission objet explicite
+      (protégé seulement par `get_queryset`) : un recruteur peut modifier le `message`
+      d'une candidature à ses offres. Règle #4 — à rattacher à SPEC-04 lot 2.
+    - `JobApplication` n'a pas d'`ordering` : la liste paginée lève
+      `UnorderedObjectListWarning` (SPEC-09).
+    - Le `.env` local du développeur a `PAYMENT_PROVIDER=kpay` sans `KPAY_ENABLED` : toute
+      commande `manage.py` échoue sur `escrow.E001` (attendu depuis SPEC-03 lot 1).
 - [ ] SPEC-07 — Ledger et économie (P1)
 - [ ] SPEC-08 — Exploitation et plateforme (P0 lot 1 : sauvegardes, Sentry)
   - Décisions tranchées par le développeur (2026-12-02), pour le lot 1 :

@@ -3,6 +3,7 @@ import hmac
 import json
 from datetime import timedelta
 from decimal import Decimal
+from decimal import ROUND_CEILING
 from unittest.mock import Mock
 from unittest.mock import patch
 
@@ -26,8 +27,6 @@ from .serializers import SHIPPING_FEE_PER_KM
 from .services.delivery_hooks import on_order_paid
 from .services.order_lifecycle import OrderLifecycleError
 from .services.order_lifecycle import OrderLifecycleService
-from .services.payouts import pay_courier_for_delivery
-from .services.payouts import release_escrow_funds
 from .services.providers import FLOW_REDIRECT
 from .services.providers import FLOW_USSD
 from .services.providers import get_payment_client
@@ -41,15 +40,33 @@ from .services.providers import STATUS_FAILED
 from .services.providers import STATUS_PENDING
 from .services.providers import STATUS_SUCCESSFUL
 from .tasks import reconcile_pending_collects
-from .tasks import reconcile_pending_payouts
 from logistics.geo import haversine_km
-from logistics.models import Delivery
 from marketplace.models import Category
 from marketplace.models import Listing
 from users.models import User
 
+# Secrets de signature des webhooks en test. Depuis SPEC-03 (R-24), un secret vide refuse
+# tout webhook hors DEBUG, et Django force DEBUG=False pendant les tests : les tests de
+# webhook signent donc leurs requêtes, comme le ferait le fournisseur.
+NOTCHPAY_TEST_SECRET = "whsec_test"
+KPAY_TEST_SECRET = "kpaysecret"
 
-@override_settings(PAYMENT_PROVIDER="notchpay")
+
+def _signature(body, secret):
+    return hmac.new(secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+
+
+def _notch_signed(body):
+    return {"HTTP_X_NOTCH_SIGNATURE": _signature(body, NOTCHPAY_TEST_SECRET)}
+
+
+def _kpay_signed(body):
+    return {"HTTP_X_KPAY_SIGNATURE": _signature(body, KPAY_TEST_SECRET)}
+
+
+@override_settings(
+    PAYMENT_PROVIDER="notchpay", NOTCHPAY_WEBHOOK_HASH=NOTCHPAY_TEST_SECRET
+)
 class EscrowTests(APITestCase):
     def setUp(self):
         self.buyer = User.objects.create_user(
@@ -115,9 +132,10 @@ class EscrowTests(APITestCase):
             Decimal("4.060000"),
             Decimal("9.710000"),
         )
+        # Arrondi à l'entier XAF supérieur (SPEC-03, R-28).
         expected = (
             SHIPPING_BASE_FEE + SHIPPING_FEE_PER_KM * Decimal(str(distance))
-        ).quantize(Decimal("0.01"))
+        ).quantize(Decimal("1"), rounding=ROUND_CEILING)
 
         self.assertEqual(order.shipping_fee, expected)
         self.assertNotEqual(order.shipping_fee, Decimal("99999.00"))
@@ -385,7 +403,7 @@ class EscrowTests(APITestCase):
         self.assertNotIn("raw", response.data)
 
     @patch("escrow.services.providers.kpay.KPayClient.initialize_payment")
-    @override_settings(PAYMENT_PROVIDER="kpay")
+    @override_settings(PAYMENT_PROVIDER="kpay", KPAY_ENABLED=True)
     def test_initiate_payment_omits_checkout_url_in_ussd_flow(self, mock_init):
         # Mode USSD (push direct, KPay) : pas de page hébergée, donc pas de `checkout_url` —
         # la clé ne doit même pas apparaître dans la réponse plutôt que d'envoyer `None`, et
@@ -427,7 +445,7 @@ class EscrowTests(APITestCase):
         response = self.client.post(f"/api/orders/{order.id}/initiate_payment/", {})
         self.assertEqual(response.status_code, 400)
 
-    @override_settings(PAYMENT_PROVIDER="kpay")
+    @override_settings(PAYMENT_PROVIDER="kpay", KPAY_ENABLED=True)
     @patch("escrow.services.providers.kpay.KPayClient.initialize_payment")
     def test_initiate_payment_gateway_flow_omits_channel_and_phone(self, mock_init):
         # Demande explicite de mode page hébergée (KPay : GATEWAY, Mobile Money + cartes/
@@ -490,7 +508,7 @@ class EscrowTests(APITestCase):
         )
         order = self._create_order()
 
-        with self.assertLogs("escrow.views", level="WARNING") as logs:
+        with self.assertLogs("escrow.services.collect", level="WARNING") as logs:
             response = self.client.post(
                 f"/api/orders/{order.id}/initiate_payment/",
                 {"phone_number": "+237611000000", "channel": "mtn"},
@@ -650,6 +668,8 @@ class EscrowTests(APITestCase):
             provider_reference="notch-ref-late",
             status=STATUS_SUCCESSFUL,
             raw={"transaction": {"status": "complete"}},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
         order = self._create_order()
 
@@ -698,7 +718,7 @@ class EscrowTests(APITestCase):
             PaymentTransaction.objects.filter(order=order, status="pending").first()
         )
 
-    @patch("escrow.views._reserve_collect_slot", return_value=None)
+    @patch("escrow.services.collect._reserve_collect_slot", return_value=None)
     def test_initiate_payment_returns_409_when_slot_reservation_loses_race(
         self, mock_reserve
     ):
@@ -806,13 +826,17 @@ class EscrowTests(APITestCase):
             provider_reference="notch-ref-abc",
             status=STATUS_SUCCESSFUL,
             raw={"transaction": {"status": "complete"}},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
 
         client = APIClient()  # webhook non authentifié
+        body = self._notchpay_webhook_body("ref-abc")
         response = client.post(
             "/api/mobile-money-webhook/",
-            data=self._notchpay_webhook_body("ref-abc"),
+            data=body,
             content_type="application/json",
+            **_notch_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -841,10 +865,12 @@ class EscrowTests(APITestCase):
         )
 
         client = APIClient()
+        body = self._notchpay_webhook_body("ref-pending")
         response = client.post(
             "/api/mobile-money-webhook/",
-            data=self._notchpay_webhook_body("ref-pending"),
+            data=body,
             content_type="application/json",
+            **_notch_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -868,28 +894,30 @@ class EscrowTests(APITestCase):
             provider_reference="notch-ref-dup",
             status=STATUS_SUCCESSFUL,
             raw={"transaction": {"status": "complete"}},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
 
         client = APIClient()
         body = self._notchpay_webhook_body("ref-dup")
         client.post(
-            "/api/mobile-money-webhook/", data=body, content_type="application/json"
+            "/api/mobile-money-webhook/",
+            data=body,
+            content_type="application/json",
+            **_notch_signed(body),
         )
         client.post(
-            "/api/mobile-money-webhook/", data=body, content_type="application/json"
+            "/api/mobile-money-webhook/",
+            data=body,
+            content_type="application/json",
+            **_notch_signed(body),
         )
 
         self.assertEqual(mock_verify.call_count, 1)
 
-    @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
-    def test_confirm_reception_triggers_payout(self, mock_transfer):
+    def test_confirm_reception_triggers_payout(self):
         # Flux PR 3 : la confirmation acheteur clôture depuis `delivered` (le coursier a
-        # déjà livré) → `completed` + libération des fonds au vendeur.
-        mock_transfer.return_value = ProviderResult(
-            provider_reference="payout-ref",
-            status=STATUS_PENDING,
-            raw={"transaction": {"reference": "payout-ref"}},
-        )
+        # déjà livré) → `completed` + reversement vendeur enregistré (SPEC-02).
         order = self._create_order(status="delivered")
 
         response = self.client.post(f"/api/orders/{order.id}/confirm_reception/")
@@ -897,11 +925,7 @@ class EscrowTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         order.refresh_from_db()
         self.assertEqual(order.status, "completed")
-        self.assertTrue(
-            PaymentTransaction.objects.filter(
-                order=order, transaction_type="withdraw"
-            ).exists()
-        )
+        self.assertTrue(order.payouts.filter(kind="seller").exists())
 
     @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
     def test_confirm_reception_rejected_before_delivery(self, mock_transfer):
@@ -923,31 +947,6 @@ class EscrowTests(APITestCase):
         mock_transfer.assert_not_called()
 
     @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
-    def test_complete_and_release_is_idempotent_single_payout(self, mock_transfer):
-        # Cœur de PR 3 (double reversement, BLOQUANT #1) : deux appels — séquentiels ici,
-        # mais sérialisés par select_for_update en concurrent — à complete_and_release sur
-        # la même commande ne déclenchent qu'UN SEUL virement vendeur. L'idempotence est
-        # garantie en base par la clé unique `release:{order.id}`.
-        mock_transfer.return_value = ProviderResult(
-            provider_reference="payout-ref",
-            status=STATUS_PENDING,
-            raw={"transaction": {"reference": "payout-ref"}},
-        )
-        order = self._create_order(status="delivered")
-
-        OrderLifecycleService.complete_and_release(order.id, actor=self.buyer)
-        OrderLifecycleService.complete_and_release(order.id, actor=self.buyer)
-
-        self.assertEqual(mock_transfer.call_count, 1)
-        withdraws = PaymentTransaction.objects.filter(
-            order=order, transaction_type="withdraw"
-        )
-        self.assertEqual(withdraws.count(), 1)
-        self.assertEqual(withdraws.first().idempotency_key, f"release:{order.id}")
-        order.refresh_from_db()
-        self.assertEqual(order.status, "completed")
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
     def test_complete_and_release_rejects_invalid_status(self, mock_transfer):
         # Une clôture depuis un statut invalide (`pending`) est rejetée, sans virement.
         order = self._create_order(status="pending")
@@ -963,42 +962,6 @@ class EscrowTests(APITestCase):
                 order=order, transaction_type="withdraw"
             ).exists()
         )
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
-    def test_failed_release_does_not_consume_idempotency_key(self, mock_transfer):
-        # Régression (⚠️ escrow-reviewer) : un échec fournisseur lors du reversement ne doit
-        # PAS consommer la clé `release:{order.id}`. Sinon la commande reste `completed` sans
-        # que le vendeur soit jamais payé, et toute réconciliation ultérieure devient un no-op
-        # (argent bloqué). La ligne d'échec est enregistrée sans clé → une reprise reste possible.
-        order = self._create_order(status="delivered")
-
-        # 1er passage : fournisseur en échec → clôture + ligne withdraw `failed` sans clé.
-        mock_transfer.side_effect = NotchPayError("provider indisponible")
-        OrderLifecycleService.complete_and_release(order.id, actor=self.buyer)
-
-        order.refresh_from_db()
-        self.assertEqual(order.status, "completed")
-        failed = PaymentTransaction.objects.filter(
-            order=order, transaction_type="withdraw", status="failed"
-        )
-        self.assertEqual(failed.count(), 1)
-        self.assertIsNone(failed.first().idempotency_key)
-
-        # La clé n'ayant pas été consommée, une réconciliation peut re-tenter et réussir.
-        mock_transfer.side_effect = None
-        mock_transfer.return_value = ProviderResult(
-            provider_reference="retry-ref",
-            status=STATUS_PENDING,
-            raw={"transaction": {"reference": "retry-ref"}},
-        )
-        release_escrow_funds(order, idempotency_key=f"release:{order.id}")
-
-        released = PaymentTransaction.objects.filter(
-            order=order,
-            transaction_type="withdraw",
-            idempotency_key=f"release:{order.id}",
-        )
-        self.assertEqual(released.count(), 1)
 
     def test_mark_delivered_transitions_and_is_idempotent(self):
         # `mark_delivered` : shipped → delivered, idempotent, et rejette un statut invalide.
@@ -1019,9 +982,12 @@ class EscrowTests(APITestCase):
             OrderLifecycleService.mark_delivered(pending.id, actor=self.seller)
 
 
-@override_settings(PAYMENT_PROVIDER="notchpay")
+@override_settings(
+    PAYMENT_PROVIDER="notchpay", NOTCHPAY_WEBHOOK_HASH=NOTCHPAY_TEST_SECRET
+)
 class PaymentSafetyTests(APITestCase):
-    """PR 5 — réconciliation des reversements, idempotence du payout coursier, signature webhook."""
+    """PR 5 — signature du webhook et réconciliation des collectes (reversements : voir
+    test_spec02_payouts.py)."""
 
     def setUp(self):
         self.buyer = User.objects.create_user(
@@ -1063,339 +1029,6 @@ class PaymentSafetyTests(APITestCase):
             created_at=timezone.now() - timedelta(minutes=minutes)
         )
 
-    # ----- Repli de canal pour une collecte sans opérateur Mobile Money connu -----
-    # (paiement par carte/PayPal via la page hébergée KPay, voir InitiatePaymentSerializer)
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
-    def test_release_escrow_funds_falls_back_when_collect_channel_blank(
-        self, mock_transfer
-    ):
-        # Un `channel` vide sur la collecte (carte/PayPal) ne doit jamais être propagé tel
-        # quel à `initialize_transfer` : chez KPay, un channel vide ferait échouer l'appel
-        # (KeyError → KPayError) à chaque tentative de réconciliation, sans jamais aboutir.
-        mock_transfer.return_value = ProviderResult(
-            provider_reference="payout-ref",
-            status=STATUS_PENDING,
-            raw={"transaction": {"reference": "payout-ref"}},
-        )
-        order = self._create_order(status="delivered")
-        PaymentTransaction.objects.create(
-            order=order,
-            transaction_type="collect",
-            external_ref="ref-card",
-            channel="",
-            phone_number="",
-            amount=order.total_amount,
-            status="successful",
-        )
-
-        release_escrow_funds(order, idempotency_key=f"release:{order.id}")
-
-        self.assertEqual(
-            mock_transfer.call_args.kwargs["channel"], PaymentTransaction.CHANNELS[0][0]
-        )
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
-    def test_pay_courier_falls_back_when_collect_channel_blank(self, mock_transfer):
-        mock_transfer.return_value = ProviderResult(
-            provider_reference="courier-ref",
-            status=STATUS_PENDING,
-            raw={"transaction": {"reference": "courier-ref"}},
-        )
-        order = self._create_order(status="delivered")
-        PaymentTransaction.objects.create(
-            order=order,
-            transaction_type="collect",
-            external_ref="ref-card-courier",
-            channel="",
-            phone_number="",
-            amount=order.total_amount,
-            status="successful",
-        )
-        delivery = Delivery.objects.create(
-            order=order, courier=self.courier, status="delivered"
-        )
-
-        pay_courier_for_delivery(delivery)
-
-        self.assertEqual(
-            mock_transfer.call_args.kwargs["channel"], PaymentTransaction.CHANNELS[0][0]
-        )
-
-    # ----- Idempotence du payout coursier (point B tracké en PR 3) -----
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
-    def test_pay_courier_is_idempotent_single_payout(self, mock_transfer):
-        # Même modèle que test_complete_and_release_is_idempotent_single_payout : deux appels
-        # ne paient le coursier qu'UNE fois, garanti en base par la clé unique
-        # `courier_payout:{delivery.id}`.
-        mock_transfer.return_value = ProviderResult(
-            provider_reference="courier-ref",
-            status=STATUS_PENDING,
-            raw={"transaction": {"reference": "courier-ref"}},
-        )
-        order = self._create_order(status="delivered")
-        delivery = Delivery.objects.create(
-            order=order, courier=self.courier, status="delivered"
-        )
-
-        pay_courier_for_delivery(delivery)
-        pay_courier_for_delivery(delivery)
-
-        self.assertEqual(mock_transfer.call_count, 1)
-        payouts = PaymentTransaction.objects.filter(
-            order=order, transaction_type="courier_payout"
-        )
-        self.assertEqual(payouts.count(), 1)
-        self.assertEqual(
-            payouts.first().idempotency_key, f"courier_payout:{delivery.id}"
-        )
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
-    def test_failed_courier_payout_does_not_consume_key(self, mock_transfer):
-        # Un échec fournisseur ne consomme PAS la clé : la ligne `failed` n'a pas de clé, donc
-        # une reprise (réconciliation) reste possible sans être bloquée par la garde.
-        order = self._create_order(status="delivered")
-        delivery = Delivery.objects.create(
-            order=order, courier=self.courier, status="delivered"
-        )
-
-        mock_transfer.side_effect = NotchPayError("provider indisponible")
-        pay_courier_for_delivery(delivery)
-
-        failed = PaymentTransaction.objects.filter(
-            order=order, transaction_type="courier_payout", status="failed"
-        )
-        self.assertEqual(failed.count(), 1)
-        self.assertIsNone(failed.first().idempotency_key)
-
-        # La clé libre → une reprise réussit et pose enfin la clé.
-        mock_transfer.side_effect = None
-        mock_transfer.return_value = ProviderResult(
-            provider_reference="retry-ref",
-            status=STATUS_PENDING,
-            raw={"transaction": {"reference": "retry-ref"}},
-        )
-        pay_courier_for_delivery(delivery)
-
-        released = PaymentTransaction.objects.filter(
-            order=order,
-            transaction_type="courier_payout",
-            idempotency_key=f"courier_payout:{delivery.id}",
-        )
-        self.assertEqual(released.count(), 1)
-        self.assertEqual(released.first().status, "pending")
-
-    # ----- Réconciliation des reversements bloqués (BLOQUANT #12) -----
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.verify_transfer")
-    def test_reconcile_progresses_pending_payout_to_successful(self, mock_verify):
-        order = self._create_order(status="completed")
-        txn = PaymentTransaction.objects.create(
-            order=order,
-            transaction_type="withdraw",
-            external_ref="transfer-xyz",
-            idempotency_key=f"release:{order.id}",
-            amount=Decimal("970"),
-            channel="mtn",
-            phone_number="+237622000000",
-            status="pending",
-        )
-        self._age(txn, minutes=60)
-        mock_verify.return_value = ProviderResult(
-            provider_reference="transfer-xyz",
-            status=STATUS_SUCCESSFUL,
-            raw={"transfer": {"status": "complete"}},
-        )
-
-        resolved, reinitiated = reconcile_pending_payouts()
-
-        self.assertEqual(resolved, 1)
-        self.assertEqual(mock_verify.call_count, 1)
-        txn.refresh_from_db()
-        self.assertEqual(txn.status, "successful")
-        self.assertTrue(txn.is_success)
-        # Pas de double effet de bord : toujours une seule ligne withdraw.
-        self.assertEqual(
-            PaymentTransaction.objects.filter(
-                order=order, transaction_type="withdraw"
-            ).count(),
-            1,
-        )
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.verify_transfer")
-    def test_reconcile_marks_pending_payout_failed(self, mock_verify):
-        # Le fournisseur rapporte un échec définitif → la ligne pending passe `failed` de façon
-        # actionnable (loggée), sans nouvel appel de virement.
-        order = self._create_order(status="completed")
-        txn = PaymentTransaction.objects.create(
-            order=order,
-            transaction_type="courier_payout",
-            external_ref="transfer-ko",
-            amount=Decimal("500"),
-            channel="mtn",
-            phone_number="+237633000000",
-            status="pending",
-        )
-        self._age(txn, minutes=60)
-        mock_verify.return_value = ProviderResult(
-            provider_reference="transfer-ko",
-            status=STATUS_FAILED,
-            raw={"transfer": {"status": "failed"}},
-        )
-
-        reconcile_pending_payouts()
-
-        txn.refresh_from_db()
-        self.assertEqual(txn.status, "failed")
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.verify_transfer")
-    def test_reconcile_ignores_recent_pending_payout(self, mock_verify):
-        # Un reversement récent (sous le seuil de 30 min) ne doit pas être touché.
-        order = self._create_order(status="completed")
-        txn = PaymentTransaction.objects.create(
-            order=order,
-            transaction_type="withdraw",
-            external_ref="transfer-recent",
-            idempotency_key=f"release:{order.id}",
-            amount=Decimal("970"),
-            channel="mtn",
-            phone_number="+237622000000",
-            status="pending",
-        )
-
-        reconcile_pending_payouts()
-
-        mock_verify.assert_not_called()
-        txn.refresh_from_db()
-        self.assertEqual(txn.status, "pending")
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.verify_transfer")
-    @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
-    def test_reconcile_reinitiates_failed_withdraw(self, mock_transfer, mock_verify):
-        # Un reversement `failed` jamais initié (fail-soft : ni ref ni clé) est re-tenté de
-        # façon idempotente → une nouvelle ligne `pending` portant la clé release.
-        order = self._create_order(status="completed")
-        failed = PaymentTransaction.objects.create(
-            order=order,
-            transaction_type="withdraw",
-            amount=Decimal("970"),
-            channel="mtn",
-            phone_number="+237622000000",
-            status="failed",
-            raw_response={"error": "payout_call_failed"},
-        )
-        self._age(failed, minutes=60)
-        mock_transfer.return_value = ProviderResult(
-            provider_reference="retry-ref",
-            status=STATUS_PENDING,
-            raw={"transaction": {"reference": "retry-ref"}},
-        )
-
-        resolved, reinitiated = reconcile_pending_payouts()
-
-        self.assertEqual(reinitiated, 1)
-        self.assertEqual(mock_transfer.call_count, 1)
-        released = PaymentTransaction.objects.filter(
-            order=order,
-            transaction_type="withdraw",
-            idempotency_key=f"release:{order.id}",
-        )
-        self.assertEqual(released.count(), 1)
-        self.assertEqual(released.first().status, "pending")
-        # La ligne re-initiée est récente → pas re-vérifiée dans le même passage.
-        mock_verify.assert_not_called()
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
-    def test_reconcile_does_not_reinitiate_when_already_covered(self, mock_transfer):
-        # Une ligne `failed` sans clé mais une autre ligne portant déjà la clé release
-        # (reversement en cours) : pas de re-tentative → aucun double paiement.
-        order = self._create_order(status="completed")
-        PaymentTransaction.objects.create(
-            order=order,
-            transaction_type="withdraw",
-            external_ref="already-pending",
-            idempotency_key=f"release:{order.id}",
-            amount=Decimal("970"),
-            channel="mtn",
-            phone_number="+237622000000",
-            status="pending",
-        )
-        failed = PaymentTransaction.objects.create(
-            order=order,
-            transaction_type="withdraw",
-            amount=Decimal("970"),
-            channel="mtn",
-            phone_number="+237622000000",
-            status="failed",
-        )
-        self._age(failed, minutes=60)
-
-        _, reinitiated = reconcile_pending_payouts()
-
-        self.assertEqual(reinitiated, 0)
-        mock_transfer.assert_not_called()
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
-    def test_reconcile_stops_reinitiating_after_max_failures(self, mock_transfer):
-        # Bornage : au-delà de PAYOUT_RECONCILIATION_MAX_ATTEMPTS (5) échecs cumulés, on cesse
-        # de re-tenter (pas de retry infini silencieux) — loggé pour intervention manuelle.
-        order = self._create_order(status="completed")
-        for _ in range(5):
-            f = PaymentTransaction.objects.create(
-                order=order,
-                transaction_type="withdraw",
-                amount=Decimal("970"),
-                channel="mtn",
-                phone_number="+237622000000",
-                status="failed",
-            )
-            self._age(f, minutes=60)
-        mock_transfer.return_value = ProviderResult(
-            provider_reference="retry-ref",
-            status=STATUS_PENDING,
-            raw={"transaction": {"reference": "retry-ref"}},
-        )
-
-        _, reinitiated = reconcile_pending_payouts()
-
-        self.assertEqual(reinitiated, 0)
-        mock_transfer.assert_not_called()
-
-    @patch("escrow.services.providers.notchpay.NotchPayClient.verify_transfer")
-    def test_reconcile_bounds_stuck_pending_after_max_attempts(self, mock_verify):
-        # Bornage de la branche `pending` : un transfert que le fournisseur rapporte
-        # indéfiniment `pending` est re-vérifié au plus PAYOUT_RECONCILIATION_MAX_ATTEMPTS (5)
-        # fois, puis sort de la file (pas de retry infini silencieux).
-        order = self._create_order(status="completed")
-        txn = PaymentTransaction.objects.create(
-            order=order,
-            transaction_type="withdraw",
-            external_ref="transfer-stuck",
-            idempotency_key=f"release:{order.id}",
-            amount=Decimal("970"),
-            channel="mtn",
-            phone_number="+237622000000",
-            status="pending",
-        )
-        self._age(txn, minutes=60)
-        mock_verify.return_value = ProviderResult(
-            provider_reference="transfer-stuck",
-            status=STATUS_PENDING,
-            raw={"transfer": {"status": "pending"}},
-        )
-
-        for _ in range(5):
-            reconcile_pending_payouts()
-        self.assertEqual(mock_verify.call_count, 5)
-        txn.refresh_from_db()
-        self.assertEqual(txn.reconciliation_attempts, 5)
-        self.assertEqual(txn.status, "pending")
-
-        # 6e passage : la ligne a épuisé ses tentatives → exclue de la file, plus d'appel.
-        reconcile_pending_payouts()
-        self.assertEqual(mock_verify.call_count, 5)
-
     # ----- Réconciliation des collectes bloquées (reprise de paiement) -----
 
     @patch("escrow.services.providers.notchpay.NotchPayClient.verify_payment")
@@ -1423,6 +1056,8 @@ class PaymentSafetyTests(APITestCase):
             provider_reference="notch-ref-stuck",
             status=STATUS_SUCCESSFUL,
             raw={"transaction": {"status": "complete"}},
+            amount=Decimal("1530"),
+            currency="XAF",
         )
 
         resolved = reconcile_pending_collects()
@@ -1601,6 +1236,8 @@ class PaymentSafetyTests(APITestCase):
             provider_reference="notch-ref-sig-ok",
             status=STATUS_SUCCESSFUL,
             raw={"transaction": {"status": "complete"}},
+            amount=Decimal("1530"),
+            currency="XAF",
         )
         body = json.dumps(
             {
@@ -1652,7 +1289,10 @@ class PaymentSafetyTests(APITestCase):
         )
         client = APIClient()
         response = client.post(
-            "/api/mobile-money-webhook/", data=body, content_type="application/json"
+            "/api/mobile-money-webhook/",
+            data=body,
+            content_type="application/json",
+            **_notch_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -1692,7 +1332,10 @@ class PaymentSafetyTests(APITestCase):
         )
         client = APIClient()
         response = client.post(
-            "/api/mobile-money-webhook/", data=body, content_type="application/json"
+            "/api/mobile-money-webhook/",
+            data=body,
+            content_type="application/json",
+            **_notch_signed(body),
         )
 
         self.assertEqual(response.status_code, 400)
@@ -1721,6 +1364,8 @@ class PaymentSafetyTests(APITestCase):
             provider_reference="notch-ref-match",
             status=STATUS_SUCCESSFUL,
             raw={"transaction": {"status": "complete"}},
+            amount=Decimal("1530"),
+            currency="XAF",
         )
         body = json.dumps(
             {
@@ -1733,7 +1378,10 @@ class PaymentSafetyTests(APITestCase):
         )
         client = APIClient()
         response = client.post(
-            "/api/mobile-money-webhook/", data=body, content_type="application/json"
+            "/api/mobile-money-webhook/",
+            data=body,
+            content_type="application/json",
+            **_notch_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -1831,8 +1479,8 @@ class PushNotificationHooksTests(APITestCase):
 
         mock_delay.assert_called_once_with(
             user_id=self.seller.id,
-            title="Paiement reçu",
-            body="Tu as été payé pour ton annonce",
+            title="Vente confirmée",
+            body="L'acheteur a confirmé la réception, ton paiement est en cours",
             data={"type": "order", "id": str(order.id)},
         )
 
@@ -1865,8 +1513,8 @@ class PaymentProviderFactoryTests(TestCase):
     """Architecture multi-provider (escrow/services/providers/) : sélection du fournisseur
     actif via `settings.PAYMENT_PROVIDER`."""
 
-    @override_settings(PAYMENT_PROVIDER="kpay")
-    def test_selects_kpay_by_default_when_configured(self):
+    @override_settings(PAYMENT_PROVIDER="kpay", KPAY_ENABLED=True)
+    def test_selects_kpay_when_enabled_and_configured(self):
         client = get_payment_client()
         self.assertIsInstance(client, KPayClient)
         self.assertEqual(client.name, "kpay")
@@ -1885,7 +1533,7 @@ class PaymentProviderFactoryTests(TestCase):
         client = get_payment_client("kpay")
         self.assertIsInstance(client, KPayClient)
 
-    @override_settings(PAYMENT_PROVIDER="kpay")
+    @override_settings(PAYMENT_PROVIDER="kpay", KPAY_ENABLED=True)
     def test_blank_provider_name_falls_back_to_active_setting(self):
         # Lignes créées avant l'ajout du champ `PaymentTransaction.provider` (blank=True) :
         # une chaîne vide ne doit pas être traitée comme un nom de fournisseur.
@@ -2086,19 +1734,6 @@ class NotchPayClientTests(TestCase):
         return response
 
     @patch("escrow.services.providers.notchpay.requests.request")
-    def test_initialize_payment_extracts_transaction_reference(self, mock_request):
-        mock_request.return_value = self._mock_response(
-            200, {"transaction": {"reference": "notch-ref-1", "status": "pending"}}
-        )
-
-        result = NotchPayClient().initialize_payment(
-            amount=1000, phone="+237611000000", currency="XAF", reference="SENTAA-1"
-        )
-
-        self.assertEqual(result.provider_reference, "notch-ref-1")
-        self.assertEqual(result.status, STATUS_PENDING)
-
-    @patch("escrow.services.providers.notchpay.requests.request")
     def test_verify_transfer_parses_nested_transfer_key(self, mock_request):
         mock_request.return_value = self._mock_response(
             200, {"transfer": {"reference": "transfer-1", "status": "complete"}}
@@ -2109,10 +1744,14 @@ class NotchPayClientTests(TestCase):
         self.assertEqual(result.status, STATUS_SUCCESSFUL)
 
 
-@override_settings(PAYMENT_PROVIDER="kpay")
+@override_settings(
+    PAYMENT_PROVIDER="kpay", KPAY_ENABLED=True, KPAY_WEBHOOK_SECRET=KPAY_TEST_SECRET
+)
 class KPayWebhookTests(APITestCase):
-    """Webhook KPay (intégrateur principal) — miroir des tests de signature NotchPay
-    (PaymentSafetyTests), pour le nouvel endpoint `/kpay-webhook/`."""
+    """Webhook KPay — miroir des tests de signature NotchPay (PaymentSafetyTests), pour
+    l'endpoint `/kpay-webhook/`. KPay est désactivé par défaut (décembre 2026) : ces tests
+    l'activent explicitement pour couvrir son comportement le jour où il sera rallumé.
+    """
 
     def setUp(self):
         self.buyer = User.objects.create_user(
@@ -2164,13 +1803,17 @@ class KPayWebhookTests(APITestCase):
             provider_reference="pay_abc123",
             status=STATUS_SUCCESSFUL,
             raw={"status": "COMPLETED"},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
 
         client = APIClient()
+        body = self._body("ref-kpay-1")
         response = client.post(
             "/api/kpay-webhook/",
-            data=self._body("ref-kpay-1"),
+            data=body,
             content_type="application/json",
+            **_kpay_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -2196,12 +1839,24 @@ class KPayWebhookTests(APITestCase):
             provider_reference="pay_dup",
             status=STATUS_SUCCESSFUL,
             raw={"status": "COMPLETED"},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
 
         client = APIClient()
         body = self._body("ref-kpay-dup")
-        client.post("/api/kpay-webhook/", data=body, content_type="application/json")
-        client.post("/api/kpay-webhook/", data=body, content_type="application/json")
+        client.post(
+            "/api/kpay-webhook/",
+            data=body,
+            content_type="application/json",
+            **_kpay_signed(body),
+        )
+        client.post(
+            "/api/kpay-webhook/",
+            data=body,
+            content_type="application/json",
+            **_kpay_signed(body),
+        )
 
         self.assertEqual(mock_verify.call_count, 1)
 
@@ -2223,10 +1878,12 @@ class KPayWebhookTests(APITestCase):
         )
 
         client = APIClient()
+        body = self._body("ref-kpay-payout", event="payout.completed")
         response = client.post(
             "/api/kpay-webhook/",
-            data=self._body("ref-kpay-payout", event="payout.completed"),
+            data=body,
             content_type="application/json",
+            **_kpay_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -2253,10 +1910,12 @@ class KPayWebhookTests(APITestCase):
         )
 
         client = APIClient()
+        body = self._body("ref-cross-provider")
         response = client.post(
             "/api/kpay-webhook/",
-            data=self._body("ref-cross-provider"),
+            data=body,
             content_type="application/json",
+            **_kpay_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -2284,13 +1943,13 @@ class KPayWebhookTests(APITestCase):
         )
 
         client = APIClient()
+        # rejouée depuis un AUTRE paiement, réellement complété chez l'attaquant
+        body = self._body("ref-kpay-replay", payment_id="pay_from_another_real_payment")
         response = client.post(
             "/api/kpay-webhook/",
-            # rejouée depuis un AUTRE paiement, réellement complété chez l'attaquant
-            data=self._body(
-                "ref-kpay-replay", payment_id="pay_from_another_real_payment"
-            ),
+            data=body,
             content_type="application/json",
+            **_kpay_signed(body),
         )
 
         self.assertEqual(response.status_code, 400)
@@ -2316,13 +1975,17 @@ class KPayWebhookTests(APITestCase):
             provider_reference="pay_match",
             status=STATUS_SUCCESSFUL,
             raw={"status": "COMPLETED"},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
 
         client = APIClient()
+        body = self._body("ref-kpay-match", payment_id="pay_match")
         response = client.post(
             "/api/kpay-webhook/",
-            data=self._body("ref-kpay-match", payment_id="pay_match"),
+            data=body,
             content_type="application/json",
+            **_kpay_signed(body),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -2374,6 +2037,8 @@ class KPayWebhookTests(APITestCase):
             provider_reference="pay_goodsig",
             status=STATUS_SUCCESSFUL,
             raw={"status": "COMPLETED"},
+            amount=Decimal("1030"),
+            currency="XAF",
         )
         body = self._body("ref-kpay-goodsig")
         signature = hmac.new(b"kpaysecret", body.encode(), hashlib.sha256).hexdigest()
@@ -2411,134 +2076,6 @@ class KPayWebhookTests(APITestCase):
         self.assertEqual(response.status_code, 202)
         txn = PaymentTransaction.objects.get(order=order)
         self.assertEqual(txn.provider, "kpay")
-
-
-class PaymentReconciliationMultiProviderTests(APITestCase):
-    """La réconciliation (escrow/tasks.py) doit interroger le fournisseur qui a RÉELLEMENT
-    traité chaque transaction (`PaymentTransaction.provider`), jamais un fournisseur unique
-    codé en dur — sans quoi changer `PAYMENT_PROVIDER` casserait la réconciliation des
-    reversements déjà en cours chez l'ancien fournisseur."""
-
-    def setUp(self):
-        self.buyer = User.objects.create_user(
-            phone_number="+237611700000", first_name="Acheteur", last_name="Test"
-        )
-        self.seller = User.objects.create_user(
-            phone_number="+237622700000", first_name="Vendeur", last_name="Test"
-        )
-        self.cat = Category.objects.create(name="Test", slug="test-reconcile")
-        self.listing = Listing.objects.create(
-            seller=self.seller,
-            title="Objet",
-            description="desc",
-            price=1000,
-            category=self.cat,
-        )
-
-    def _create_order(self, **kwargs):
-        defaults = dict(
-            buyer=self.buyer,
-            listing=self.listing,
-            item_price=Decimal("1000"),
-            service_fee=Decimal("30"),
-            total_amount=Decimal("1030"),
-            status="completed",
-        )
-        defaults.update(kwargs)
-        return Order.objects.create(**defaults)
-
-    def _age(self, txn, minutes):
-        PaymentTransaction.objects.filter(pk=txn.pk).update(
-            created_at=timezone.now() - timedelta(minutes=minutes)
-        )
-
-    @override_settings(PAYMENT_PROVIDER="kpay")
-    @patch("escrow.services.providers.kpay.KPayClient.verify_transfer")
-    @patch("escrow.services.providers.notchpay.NotchPayClient.verify_transfer")
-    def test_reconciliation_queries_each_transaction_own_provider(
-        self, mock_notchpay_verify, mock_kpay_verify
-    ):
-        notchpay_order = self._create_order()
-        notchpay_txn = PaymentTransaction.objects.create(
-            order=notchpay_order,
-            transaction_type="withdraw",
-            external_ref="notch-transfer-1",
-            provider="notchpay",
-            idempotency_key=f"release:{notchpay_order.id}",
-            amount=Decimal("970"),
-            channel="mtn",
-            phone_number="+237622700000",
-            status="pending",
-        )
-        self._age(notchpay_txn, minutes=60)
-
-        kpay_order = self._create_order()
-        kpay_txn = PaymentTransaction.objects.create(
-            order=kpay_order,
-            transaction_type="withdraw",
-            external_ref="wdr_kpay_1",
-            provider="kpay",
-            idempotency_key=f"release:{kpay_order.id}",
-            amount=Decimal("970"),
-            channel="mtn",
-            phone_number="+237622700000",
-            status="pending",
-        )
-        self._age(kpay_txn, minutes=60)
-
-        mock_notchpay_verify.return_value = ProviderResult(
-            provider_reference="notch-transfer-1",
-            status=STATUS_SUCCESSFUL,
-            raw={"transfer": {"status": "complete"}},
-        )
-        mock_kpay_verify.return_value = ProviderResult(
-            provider_reference="wdr_kpay_1",
-            status=STATUS_SUCCESSFUL,
-            raw={"status": "COMPLETED"},
-        )
-
-        resolved, _ = reconcile_pending_payouts()
-
-        self.assertEqual(resolved, 2)
-        # Chaque mock n'a été appelé qu'avec SA propre référence — jamais avec celle de
-        # l'autre fournisseur.
-        mock_notchpay_verify.assert_called_once_with("notch-transfer-1")
-        mock_kpay_verify.assert_called_once_with("wdr_kpay_1")
-        notchpay_txn.refresh_from_db()
-        kpay_txn.refresh_from_db()
-        self.assertEqual(notchpay_txn.status, "successful")
-        self.assertEqual(kpay_txn.status, "successful")
-
-    @override_settings(PAYMENT_PROVIDER="kpay")
-    @patch("escrow.services.providers.kpay.KPayClient.verify_transfer")
-    def test_reconciliation_falls_back_to_active_provider_for_blank_legacy_rows(
-        self, mock_kpay_verify
-    ):
-        # Ligne créée avant l'ajout du champ `provider` (blank=True, voir escrow/models.py) :
-        # doit retomber sur le fournisseur actuellement actif plutôt que de planter.
-        order = self._create_order()
-        txn = PaymentTransaction.objects.create(
-            order=order,
-            transaction_type="withdraw",
-            external_ref="legacy-ref",
-            provider="",
-            idempotency_key=f"release:{order.id}",
-            amount=Decimal("970"),
-            channel="mtn",
-            phone_number="+237622700000",
-            status="pending",
-        )
-        self._age(txn, minutes=60)
-        mock_kpay_verify.return_value = ProviderResult(
-            provider_reference="legacy-ref",
-            status=STATUS_SUCCESSFUL,
-            raw={"status": "COMPLETED"},
-        )
-
-        resolved, _ = reconcile_pending_payouts()
-
-        self.assertEqual(resolved, 1)
-        mock_kpay_verify.assert_called_once_with("legacy-ref")
 
 
 class EscrowAdminIntegrityTests(TestCase):

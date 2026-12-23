@@ -20,7 +20,7 @@ from .models import Delivery
 from .services import notify_nearby_couriers
 from chat.middleware import JWTAuthMiddleware
 from escrow.models import Order
-from escrow.models import PaymentTransaction
+from escrow.models import Payout
 from escrow.services.delivery_hooks import on_order_paid
 from escrow.services.providers import ProviderResult
 from escrow.services.providers import STATUS_PENDING
@@ -303,20 +303,16 @@ class LogisticsTests(APITestCase):
         # La commande est `delivered`, PAS `completed` : les fonds vendeur restent bloqués.
         self.assertEqual(self.order.status, "delivered")
         self.assertTrue(
-            PaymentTransaction.objects.filter(
-                order=self.order, transaction_type="courier_payout"
-            ).exists()
+            Payout.objects.filter(order=self.order, kind="courier").exists()
         )
         self.assertFalse(
-            PaymentTransaction.objects.filter(
-                order=self.order, transaction_type="withdraw"
-            ).exists()
+            Payout.objects.filter(order=self.order, kind="seller").exists()
         )
 
     @patch("escrow.services.providers.notchpay.NotchPayClient.initialize_transfer")
     def test_two_step_closure_courier_then_buyer_releases_once(self, mock_transfer):
         # Bout-en-bout : le coursier livre (delivered) puis l'acheteur confirme (completed +
-        # un seul virement vendeur). Vérifie qu'un unique reversement `withdraw` est créé —
+        # un seul virement vendeur). Vérifie qu'un unique reversement vendeur est créé —
         # les deux chemins ne libèrent plus les fonds chacun de leur côté.
         # Références distinctes par appel : le payout coursier et le reversement vendeur
         # créent chacun une PaymentTransaction dont l'external_ref est unique.
@@ -354,9 +350,7 @@ class LogisticsTests(APITestCase):
         self.order.refresh_from_db()
         self.assertEqual(self.order.status, "completed")
         self.assertEqual(
-            PaymentTransaction.objects.filter(
-                order=self.order, transaction_type="withdraw"
-            ).count(),
+            Payout.objects.filter(order=self.order, kind="seller").count(),
             1,
         )
 

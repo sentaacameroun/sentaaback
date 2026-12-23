@@ -3,12 +3,15 @@ from django.conf import settings
 
 from .base import FLOW_REDIRECT
 from .base import FLOW_USSD
+from .base import is_definitive_refusal
+from .base import parse_provider_amount
 from .base import PaymentProviderClient
 from .base import PaymentProviderError
 from .base import ProviderResult
 from .base import STATUS_FAILED
 from .base import STATUS_PENDING
 from .base import STATUS_SUCCESSFUL
+from .base import to_xaf_units
 
 _CHANNEL_TO_KPAY_PROVIDER = {
     "mtn": "MTN_MOMO_CMR",
@@ -24,12 +27,14 @@ class KPayError(PaymentProviderError):
 
 
 class KPayClient(PaymentProviderClient):
-    """Intégrateur principal (voir `settings.PAYMENT_PROVIDER`). Doc :
+    """Désactivé par défaut depuis décembre 2026 (tarifs), voir `settings.KPAY_ENABLED` ;
+    code conservé pour pouvoir le réactiver. Doc :
     https://kpay.site/documentation — auth par en-têtes `X-API-Key` / `X-Secret-Key`, montants
     en unité entière de la devise (pas de sous-unité), statuts PENDING/PROCESSING/COMPLETED/
     FAILED/CANCELLED normalisés ici vers le vocabulaire commun (voir `.base`)."""
 
     name = "kpay"
+    supports_hosted_page = True
 
     def __init__(self):
         self.base_url = settings.KPAY_BASE_URL.rstrip("/")
@@ -55,9 +60,11 @@ class KPayClient(PaymentProviderClient):
 
         if not response.ok:
             message = payload.get("message") if isinstance(payload, dict) else None
-            raise KPayError(
+            error = KPayError(
                 f"KPay error {response.status_code}: {message or response.text}"
             )
+            error.not_executed = is_definitive_refusal(response.status_code)
+            raise error
         return payload
 
     @staticmethod
@@ -65,7 +72,9 @@ class KPayClient(PaymentProviderClient):
         try:
             return _CHANNEL_TO_KPAY_PROVIDER[channel]
         except KeyError:
-            raise KPayError(f"Canal KPay non supporté : {channel!r}") from None
+            error = KPayError(f"Canal KPay non supporté : {channel!r}")
+            error.not_executed = True
+            raise error from None
 
     @staticmethod
     def _normalize_status(raw_status):
@@ -90,7 +99,7 @@ class KPayClient(PaymentProviderClient):
         cancel_url=None,
     ):
         payload = {
-            "amount": int(amount),
+            "amount": to_xaf_units(amount),
             "externalId": reference,
             "description": description,
         }
@@ -129,10 +138,16 @@ class KPayClient(PaymentProviderClient):
 
     def verify_payment(self, provider_reference):
         result = self._request("GET", f"/api/v1/payments/{provider_reference}")
+        # ⚠️ NON VÉRIFIÉ : la doc KPay était en maintenance lors de SPEC-03 (décembre 2026).
+        # `amount`/`currency` au premier niveau sont supposés. À confirmer avant de réactiver
+        # KPay, en passant d'abord COLLECT_AMOUNT_CHECK=log : un mauvais nom de champ ferait
+        # refuser tous les paiements.
         return ProviderResult(
             provider_reference=result.get("id", provider_reference),
             status=self._normalize_status(result.get("status")),
             raw=result,
+            amount=parse_provider_amount(result.get("amount")),
+            currency=result.get("currency"),
         )
 
     def initialize_transfer(
@@ -144,9 +159,10 @@ class KPayClient(PaymentProviderClient):
         currency,
         reference=None,
         description="",
+        beneficiary_name=None,
     ):
         payload = {
-            "amount": int(amount),
+            "amount": to_xaf_units(amount),
             "provider": self._channel_to_provider(channel),
             "phoneNumber": account_number,
             "description": description,

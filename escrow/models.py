@@ -78,6 +78,113 @@ class Order(models.Model):
         ordering = ["-created_at"]
 
 
+class Payout(models.Model):
+    """
+    Intention de reversement (SPEC-02), enregistrée dans la MÊME transaction que la décision
+    métier (commande clôturée, livraison confirmée), puis exécutée de façon asynchrone par
+    `escrow.services.payouts.execute_payout`. Chaque appel au fournisseur est tracé à part,
+    par une `PaymentTransaction` liée (une ligne par tentative).
+
+        requested ──▶ submitted ──▶ succeeded
+            ▲             │
+            └── relance ──┴──▶ failed
+
+    `submitted` est écrit AVANT l'appel réseau. Un `submitted` sans `provider_reference` est
+    donc un appel dont l'issue est inconnue : il n'est jamais relancé automatiquement.
+    """
+
+    KINDS = (("seller", "Vendeur"), ("courier", "Livreur"))
+    STATUS_REQUESTED = "requested"
+    STATUS_SUBMITTED = "submitted"
+    STATUS_SUCCEEDED = "succeeded"
+    STATUS_FAILED = "failed"
+    STATUS_CANCELLED = "cancelled"
+    STATUS_CHOICES = (
+        (STATUS_REQUESTED, "À envoyer"),
+        (STATUS_SUBMITTED, "Envoyé, en attente de confirmation"),
+        (STATUS_SUCCEEDED, "Payé"),
+        (STATUS_FAILED, "Échoué"),
+        (STATUS_CANCELLED, "Annulé"),
+    )
+    HOLD_NO_ACCOUNT = "no_account"
+    HOLD_CHANNEL = "channel_unavailable"
+    HOLD_REASONS = (
+        (HOLD_NO_ACCOUNT, "Pas de compte de paiement vérifié"),
+        (HOLD_CHANNEL, "Retraits indisponibles chez cet opérateur"),
+    )
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    order = models.ForeignKey(
+        Order,
+        on_delete=models.PROTECT,
+        related_name="payouts",
+        verbose_name="commande",
+    )
+    kind = models.CharField("bénéficiaire", max_length=10, choices=KINDS)
+    beneficiary = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="payouts",
+        verbose_name="utilisateur payé",
+    )
+    # Vide tant que le bénéficiaire n'a pas de compte vérifié (fonds conservés). Figé dès le
+    # premier envoi ; seule une relance manuelle ou une mise en attente permet d'en changer.
+    payout_account = models.ForeignKey(
+        "users.PayoutAccount",
+        on_delete=models.PROTECT,
+        related_name="payouts",
+        null=True,
+        blank=True,
+        verbose_name="compte de paiement",
+    )
+    amount = models.DecimalField("montant", max_digits=12, decimal_places=2)
+    # `release:{order}` / `courier_payout:{delivery}` : une seule intention possible.
+    idempotency_key = models.CharField("clé d'idempotence", max_length=255, unique=True)
+    status = models.CharField(
+        "statut",
+        max_length=10,
+        choices=STATUS_CHOICES,
+        default=STATUS_REQUESTED,
+        db_index=True,
+    )
+    hold_reason = models.CharField(
+        "motif d'attente", max_length=20, choices=HOLD_REASONS, blank=True
+    )
+    # De l'argent est peut-être déjà parti (reprise de l'historique, transfert annulé après
+    # coup, rattachement manuel…). Interdit toute relance automatique, et toute relance
+    # manuelle sans attestation d'une vérification chez le fournisseur.
+    uncertain = models.BooleanField("à vérifier chez le fournisseur", default=False)
+    # Envois depuis la dernière (re)lance : borne la relance automatique.
+    attempts = models.PositiveSmallIntegerField("envois", default=0)
+    # `requested` : pas d'envoi avant cette date. `submitted` : prochaine vérification.
+    next_attempt_at = models.DateTimeField("prochaine action", null=True, blank=True)
+    last_error = models.TextField("dernière erreur", blank=True)
+    provider = models.CharField("fournisseur", max_length=20, blank=True)
+    provider_reference = models.CharField(
+        "référence fournisseur", max_length=150, blank=True
+    )
+    submitted_at = models.DateTimeField("envoyé le", null=True, blank=True)
+    completed_at = models.DateTimeField("payé le", null=True, blank=True)
+    # Dernière alerte envoyée : évite d'alerter à chaque passage de la tâche planifiée.
+    alerted_at = models.DateTimeField("alerté le", null=True, blank=True)
+    created_at = models.DateTimeField("créé le", auto_now_add=True)
+    updated_at = models.DateTimeField("modifié le", auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name = "reversement"
+        verbose_name_plural = "reversements"
+        permissions = [("relaunch_payout", "Peut relancer un reversement")]
+        constraints = [
+            models.CheckConstraint(
+                check=models.Q(amount__gt=0), name="payout_amount_positive"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.get_kind_display()} — commande {str(self.order_id)[:8].upper()}"
+
+
 class PaymentTransaction(models.Model):
     """
     Trace brute des échanges avec les fournisseurs de paiement Mobile Money (NotchPay, KPay,
@@ -117,6 +224,14 @@ class PaymentTransaction(models.Model):
     # transactions lève une IntegrityError au niveau base (voir escrow/tests.py).
     order = models.ForeignKey(
         Order, on_delete=models.PROTECT, related_name="transactions"
+    )
+    # Reversement dont cette ligne trace UNE tentative (vide pour une collecte).
+    payout = models.ForeignKey(
+        Payout,
+        on_delete=models.PROTECT,
+        related_name="transactions",
+        null=True,
+        blank=True,
     )
     transaction_type = models.CharField(
         max_length=20, choices=TRANSACTION_TYPES, default="collect"
@@ -165,5 +280,12 @@ class PaymentTransaction(models.Model):
                 fields=["order"],
                 condition=models.Q(status="pending", transaction_type="collect"),
                 name="unique_pending_collect_per_order",
-            )
+            ),
+            # Garde-fou dur contre le double virement : une nouvelle tentative n'est
+            # possible que si toutes les précédentes sont `failed`.
+            models.UniqueConstraint(
+                fields=["payout"],
+                condition=models.Q(status__in=["pending", "successful"]),
+                name="unique_live_transaction_per_payout",
+            ),
         ]

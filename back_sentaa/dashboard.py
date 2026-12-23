@@ -8,7 +8,6 @@ modèle concerné : un compte staff sans permission ne voit aucun chiffre.
 from datetime import timedelta
 from decimal import Decimal
 
-from django.conf import settings
 from django.db.models import Count
 from django.db.models import Q
 from django.db.models import Sum
@@ -20,7 +19,8 @@ from back_sentaa.admin_ui import can_view
 from back_sentaa.admin_ui import changelist_url
 from back_sentaa.admin_ui import get_model_admin
 from escrow.models import Order
-from escrow.models import PaymentTransaction
+from escrow.services.payouts import blocked_payouts
+from escrow.services.payouts import held_payouts
 from logistics.models import Delivery
 from marketplace.models import Listing
 from users.models import User
@@ -158,23 +158,27 @@ def _todo(request):
     """Éléments qui attendent une intervention humaine, par ordre d'urgence."""
     todo = []
 
-    if can_view(request, "escrow.PaymentTransaction"):
-        stuck = PaymentTransaction.objects.filter(
-            status="pending",
-            transaction_type__in=("withdraw", "courier_payout"),
-            reconciliation_attempts__gte=settings.PAYOUT_RECONCILIATION_MAX_ATTEMPTS,
-        ).count()
+    if can_view(request, "escrow.Payout"):
+        stuck = blocked_payouts().count()
         if stuck:
             todo.append(
                 {
                     "title": "Reversements bloqués",
-                    "detail": "La réconciliation automatique a abandonné.",
+                    "detail": "Échec définitif ou envoi sans confirmation.",
                     "count": stuck,
                     "url": changelist_url(
-                        "escrow.PaymentTransaction",
-                        "status__exact=pending"
-                        "&transaction_type__in=withdraw,courier_payout",
+                        "escrow.Payout", "status__in=failed,submitted"
                     ),
+                }
+            )
+        held = held_payouts().count()
+        if held:
+            todo.append(
+                {
+                    "title": "Reversements en attente",
+                    "detail": "Compte de paiement manquant ou opérateur fermé.",
+                    "count": held,
+                    "url": changelist_url("escrow.Payout", "status__exact=requested"),
                 }
             )
 

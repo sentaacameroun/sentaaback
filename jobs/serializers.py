@@ -48,6 +48,10 @@ class JobApplicationSerializer(serializers.ModelSerializer):
     # passerait tel quel au renderer JSON, qui ne sait pas l'encoder nativement (contrairement
     # à `PhoneNumberField` utilisé pour les champs directs de `User`, voir users/serializers.py).
     applicant_phone = serializers.SerializerMethodField()
+    # Le CV n'est jamais exposé par URL dans la représentation (SPEC-06 lot 1, R-56) :
+    # `cv_file` est en écriture seule, le client le télécharge via
+    # `GET /job-applications/{id}/cv/`, qui contrôle l'accès et renvoie une URL signée.
+    has_cv = serializers.SerializerMethodField()
 
     class Meta:
         model = JobApplication
@@ -58,11 +62,16 @@ class JobApplicationSerializer(serializers.ModelSerializer):
             "applicant_name",
             "applicant_phone",
             "cv_file",
+            "has_cv",
             "message",
             "status",
             "applied_at",
         ]
         read_only_fields = ["status", "applied_at"]
+        extra_kwargs = {"cv_file": {"write_only": True}}
+
+    def get_has_cv(self, obj):
+        return bool(obj.cv_file)
 
     def get_applicant_name(self, obj):
         return f"{obj.applicant.first_name} {obj.applicant.last_name}".strip()

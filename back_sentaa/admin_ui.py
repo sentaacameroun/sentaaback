@@ -18,11 +18,13 @@ SIDEBAR_GROUPS = (
         [
             ("Commandes", "shopping_bag", "escrow.Order"),
             ("Transactions", "account_balance_wallet", "escrow.PaymentTransaction"),
+            ("Reversements", "payments", "escrow.Payout"),
             ("Livraisons", "local_shipping", "logistics.Delivery"),
             ("Annonces", "storefront", "marketplace.Listing"),
             ("Offres d'emploi", "work", "jobs.JobOffer"),
             ("Candidatures", "description", "jobs.JobApplication"),
             ("Utilisateurs", "group", "users.User"),
+            ("Comptes de paiement", "account_balance", "users.PayoutAccount"),
             ("Entreprises", "apartment", "companies.CompanyProfile"),
         ],
     ),

@@ -2,6 +2,7 @@ import logging
 
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
+from django.db import transaction
 
 from logistics.geo import haversine_km
 from logistics.models import Delivery
@@ -10,6 +11,15 @@ logger = logging.getLogger(__name__)
 
 
 def create_delivery_for_order(order):
+    """
+    Crée la livraison dans la transaction de l'appelant (donnée en base, rien d'externe),
+    puis planifie le dispatch des coursiers APRÈS commit, en tâche Celery (SPEC-03, R-26).
+    Avant, `notify_nearby_couriers` (channel layer Redis) tournait dans la transaction du
+    webhook de paiement : une panne Redis annulait le crédit de la commande.
+
+    `robust=True` : si la tâche ne peut même pas être mise en file (broker Redis en panne),
+    l'erreur est loggée au lieu de remonter au webhook, dont le crédit est déjà commité.
+    """
     seller = order.listing.seller
     delivery, created = Delivery.objects.get_or_create(
         order=order,
@@ -21,7 +31,11 @@ def create_delivery_for_order(order):
         },
     )
     if created:
-        notify_nearby_couriers(delivery)
+        from logistics.tasks import notify_nearby_couriers_task
+
+        transaction.on_commit(
+            lambda: notify_nearby_couriers_task.delay(str(delivery.id)), robust=True
+        )
     return delivery
 
 

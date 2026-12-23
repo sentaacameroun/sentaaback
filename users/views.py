@@ -7,8 +7,11 @@ from django.db import transaction
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from drf_spectacular.utils import OpenApiResponse
+from rest_framework import mixins
 from rest_framework import permissions
 from rest_framework import status
+from rest_framework import viewsets
+from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
@@ -16,12 +19,20 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from common.images.validators import ImageFileValidator
+from users.models import PayoutAccount
+from users.permissions import IsPayoutAccountOwner
 from users.serializers import OTPRequestSerializer
 from users.serializers import OTPVerifySerializer
+from users.serializers import PayoutAccountSerializer
+from users.serializers import PayoutAccountVerifySerializer
 from users.serializers import RegisterSerializer
 from users.serializers import UserSerializer
 from users.services.otpservice import OTPSendError
 from users.services.otpservice import OTPService
+from users.services.payoutaccounts import AccountNotVerified
+from users.services.payoutaccounts import activate_account
+from users.services.payoutaccounts import send_verification_code
+from users.services.payoutaccounts import verify_account
 
 User = get_user_model()
 logger = logging.getLogger(__name__)
@@ -266,3 +277,91 @@ class ApplyCourierView(APIView):
         return Response(
             {"detail": "Candidature envoyée, en attente de validation."}, status=201
         )
+
+
+@extend_schema(tags=["Comptes de paiement"])
+class PayoutAccountViewSet(
+    mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet
+):
+    """
+    Comptes Mobile Money sur lesquels l'utilisateur est payé. Ni modification ni suppression :
+    changer de numéro, c'est ajouter un compte et le vérifier, l'historique des paiements
+    garde sa destination réelle.
+    """
+
+    serializer_class = PayoutAccountSerializer
+    permission_classes = [permissions.IsAuthenticated, IsPayoutAccountOwner]
+    pagination_class = None
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return PayoutAccount.objects.none()
+        return PayoutAccount.objects.filter(user=self.request.user)
+
+    def get_throttles(self):
+        # Chaque envoi coûte un SMS vers un numéro choisi par l'appelant : quota serré.
+        scope = {
+            "create": "payout_account_sms",
+            "request_otp": "payout_account_sms",
+            "verify": "otp",
+        }.get(self.action)
+        if scope is None:
+            return super().get_throttles()
+        self.throttle_scope = scope
+        return [ScopedRateThrottle()]
+
+    def _send_code(self, account, success_status):
+        try:
+            send_verification_code(account)
+        except OTPSendError:
+            return Response(
+                {"error": "Échec de l'envoi du code, réessayez."}, status=502
+            )
+        return Response(self.get_serializer(account).data, status=success_status)
+
+    @extend_schema(summary="Ajouter un compte (envoie un code sur ce numéro)")
+    def create(self, request):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        account, created = PayoutAccount.objects.get_or_create(
+            user=request.user,
+            operator=serializer.validated_data["operator"],
+            msisdn=serializer.validated_data["msisdn"],
+        )
+        if account.verified_at:
+            return Response(self.get_serializer(account).data)
+        return self._send_code(account, 201 if created else 200)
+
+    @extend_schema(summary="Renvoyer le code de vérification", request=None)
+    @action(detail=True, methods=["post"], url_path="request-otp")
+    def request_otp(self, request, pk=None):
+        account = self.get_object()
+        if account.verified_at:
+            return Response({"error": "Ce compte est déjà vérifié."}, status=400)
+        return self._send_code(account, 200)
+
+    @extend_schema(
+        summary="Vérifier le compte et l'activer",
+        request=PayoutAccountVerifySerializer,
+        responses=PayoutAccountSerializer,
+    )
+    @action(detail=True, methods=["post"])
+    def verify(self, request, pk=None):
+        account = self.get_object()
+        serializer = PayoutAccountVerifySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if not verify_account(account, serializer.validated_data["otp_code"]):
+            return Response({"error": "Code invalide ou expiré."}, status=400)
+        return Response(self.get_serializer(account).data)
+
+    @extend_schema(summary="Choisir ce compte (déjà vérifié)", request=None)
+    @action(detail=True, methods=["post"], url_path="set-default")
+    def set_default(self, request, pk=None):
+        account = self.get_object()
+        try:
+            activate_account(account)
+        except AccountNotVerified:
+            return Response(
+                {"error": "Ce compte doit d'abord être vérifié."}, status=400
+            )
+        return Response(self.get_serializer(account).data)

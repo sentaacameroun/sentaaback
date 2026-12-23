@@ -173,11 +173,11 @@ CELERY_BEAT_SCHEDULE = {
         "task": "notifications.tasks.send_weekly_newsletter",
         "schedule": crontab(hour=7, minute=0, day_of_week=1),  # lundi matin, ~8h WAT
     },
-    # Réconciliation des reversements Mobile Money bloqués (BLOQUANT #12) : les transferts
-    # sont asynchrones et sans webhook de statut → cette tâche interroge /transfers/{ref}.
+    # Filet des reversements (SPEC-02) : les transferts sont asynchrones et sans webhook de
+    # statut. Chaque reversement porte sa propre échéance (`Payout.next_attempt_at`).
     "reconcile-pending-payouts": {
         "task": "escrow.tasks.reconcile_pending_payouts",
-        "schedule": crontab(minute="*/15"),  # tous les quarts d'heure
+        "schedule": crontab(minute="*/5"),
     },
     # Réconciliation des collectes (paiement acheteur) restées `pending` trop longtemps —
     # symétrique de reconcile-pending-payouts, côté entrée d'argent (voir escrow/models.py,
@@ -196,10 +196,9 @@ ESCROW_PENDING_REMINDER_HOURS = int(os.getenv("ESCROW_PENDING_REMINDER_HOURS", "
 RECEPTION_REMINDER_DAYS = int(os.getenv("RECEPTION_REMINDER_DAYS", "3"))
 APPLICATION_REMINDER_DAYS = int(os.getenv("APPLICATION_REMINDER_DAYS", "5"))
 
-# Réconciliation des reversements (escrow/tasks.py) : délai avant de considérer un transfert
-# `pending` comme bloqué, et nombre max de re-vérifications avant escalade manuelle (borne le
-# retry — pas de boucle infinie silencieuse).
-PAYOUT_RECONCILIATION_MINUTES = int(os.getenv("PAYOUT_RECONCILIATION_MINUTES", "30"))
+# Reversements (escrow/services/payouts.py) : délai sans confirmation du fournisseur avant
+# alerte, et nombre max d'envois automatiques avant l'échec définitif (relance manuelle).
+PAYOUT_STUCK_ALERT_MINUTES = int(os.getenv("PAYOUT_STUCK_ALERT_MINUTES", "120"))
 PAYOUT_RECONCILIATION_MAX_ATTEMPTS = int(
     os.getenv("PAYOUT_RECONCILIATION_MAX_ATTEMPTS", "5")
 )
@@ -252,6 +251,7 @@ REST_FRAMEWORK = {
         "user": "1000/day",
         "otp": "5/min",
         "delivery_confirmation": "5/min",
+        "payout_account_sms": "10/hour",
     },
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
@@ -368,6 +368,15 @@ AWS_S3_ENDPOINT_URL = os.getenv(
 AWS_DEFAULT_ACL = None
 AWS_S3_FILE_OVERWRITE = False
 
+# Stockage PRIVÉ des données personnelles (CV, SPEC-06 lot 1, R-56) : bucket privé
+# compatible S3 (Cloudflare R2, décision 1 de SPEC-06), jamais servi par nginx. L'API ne
+# renvoie qu'une URL signée qui expire après PRIVATE_FILE_URL_TTL_SECONDS. Sans bucket
+# (dev, tests), repli sur un dossier local hors de MEDIA_ROOT, servi par une vue Django à
+# jeton signé (jobs/storage.py) ; hors DEBUG, le check jobs.E001 exige le bucket.
+PRIVATE_FILE_URL_TTL_SECONDS = int(os.getenv("PRIVATE_FILE_URL_TTL_SECONDS", "300"))
+PRIVATE_MEDIA_ROOT = os.path.join(BASE_DIR, "private_media")
+PRIVATE_STORAGE_BUCKET_NAME = os.getenv("PRIVATE_STORAGE_BUCKET_NAME", "")
+
 # Variante "Compressed" (gzip/brotli, sans hash de contenu) : la variante "Manifest" échoue
 # au collectstatic dès qu'un asset tiers référence un .map absent de son package.
 STORAGES = {
@@ -379,13 +388,33 @@ STORAGES = {
         if AWS_STORAGE_BUCKET_NAME
         else {"BACKEND": "django.core.files.storage.FileSystemStorage"}
     ),
+    "private": (
+        {
+            "BACKEND": "storages.backends.s3boto3.S3Boto3Storage",
+            "OPTIONS": {
+                "bucket_name": PRIVATE_STORAGE_BUCKET_NAME,
+                "endpoint_url": os.getenv("PRIVATE_STORAGE_ENDPOINT_URL") or None,
+                "region_name": os.getenv("PRIVATE_STORAGE_REGION_NAME") or "auto",
+                "access_key": os.getenv("PRIVATE_STORAGE_ACCESS_KEY_ID", ""),
+                "secret_key": os.getenv("PRIVATE_STORAGE_SECRET_ACCESS_KEY", ""),
+                "signature_version": "s3v4",
+                "default_acl": None,
+                "querystring_auth": True,
+                "querystring_expire": PRIVATE_FILE_URL_TTL_SECONDS,
+                "file_overwrite": False,
+                "custom_domain": None,
+            },
+        }
+        if PRIVATE_STORAGE_BUCKET_NAME
+        else {"BACKEND": "jobs.storage.PrivateFileSystemStorage"}
+    ),
 }
 
 # Cloudinary : stockage des IMAGES uniquement (logos entreprise, icônes catégorie, photos
 # d'annonces, pièce d'identité coursier — voir les champs `CloudinaryField` dans
 # users/marketplace/companies/models.py et la validation/URLs partagées dans common/images/).
-# Les autres fichiers (CV en PDF, jobs.JobApplication.cv_file) restent sur le stockage
-# ci-dessus (S3/local) : ce n'est pas de l'image, ça n'a pas sa place sur le plan gratuit
+# Les CV en PDF (jobs.JobApplication.cv_file) vont sur le stockage "private" ci-dessus :
+# ce ne sont pas des images, ils n'ont pas leur place sur le plan gratuit
 # Cloudinary dont le quota (25 crédits/mois) est déjà dimensionné pour les seules images.
 # "cloudinary" dans INSTALLED_APPS ci-dessus est nécessaire pour que le SDK lise ce dict.
 CLOUDINARY = {
@@ -413,40 +442,52 @@ if not DEBUG:
     )  # 30 jours
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = True
-    # Le healthcheck Docker interroge les sondes en HTTP sur localhost : sans cette exemption,
-    # il recevrait une redirection 301 vers HTTPS, que curl considère comme un succès.
-    SECURE_REDIRECT_EXEMPT = [r"^healthz(/live)?$"]
+
+# Le healthcheck Docker interroge les sondes en HTTP sur localhost : sans cette exemption,
+# il recevrait une redirection 301 vers HTTPS, que curl considère comme un succès. Définie
+# hors du bloc ci-dessus (sans effet tant que SECURE_SSL_REDIRECT est False) pour que le test
+# `test_probes_are_not_redirected_to_https` vérifie la vraie config quel que soit DEBUG.
+SECURE_REDIRECT_EXEMPT = [r"^healthz(/live)?$"]
 
 # Fournisseur Mobile Money actif (architecture multi-provider, voir
-# escrow/services/providers/) : "kpay" (intégrateur principal) ou "notchpay" (fournisseur
-# historique, conservé — ses webhooks avaient un problème de fiabilité en prod). Un seul actif
-# à la fois pour toute NOUVELLE opération ; les transactions déjà en cours gardent le
-# fournisseur qui les a traitées (`PaymentTransaction.provider`), y compris pour la
-# réconciliation (escrow/tasks.py) — changer cette variable n'affecte pas les paiements déjà
-# initiés avec l'autre fournisseur.
-PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "kpay")
+# escrow/services/providers/) : "notchpay" (par défaut) ou "kpay" (désactivé, voir
+# KPAY_ENABLED). Un seul actif à la fois pour toute NOUVELLE opération ; les transactions
+# déjà en cours gardent le fournisseur qui les a traitées (`PaymentTransaction.provider`), y
+# compris pour la réconciliation (escrow/tasks.py) — changer cette variable n'affecte pas les
+# paiements déjà initiés avec l'autre fournisseur.
+PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "notchpay")
 
-# KPay (agrégateur Mobile Money multi-pays — intégrateur principal, voir PAYMENT_PROVIDER
-# ci-dessus). Clés générées depuis l'écran "Applications" du dashboard KPay.
-# https://kpay.site/documentation
+# KPay — désactivé depuis décembre 2026 (tarifs trop élevés), code conservé. Pour le
+# rallumer : KPAY_ENABLED=true, puis PAYMENT_PROVIDER=kpay pour en faire le fournisseur actif.
+# Désactivé, il n'ouvre plus aucune opération et son webhook répond 404 ; la réconciliation
+# des transactions déjà ouvertes chez lui continue. https://kpay.site/documentation
+KPAY_ENABLED = os.getenv("KPAY_ENABLED", "False").lower() == "true"
 KPAY_BASE_URL = os.getenv("KPAY_BASE_URL", "https://admin.kpay.site")
 KPAY_API_KEY = os.getenv("KPAY_API_KEY", "")
 KPAY_SECRET_KEY = os.getenv("KPAY_SECRET_KEY", "")
 # Secret HMAC-SHA256 vérifiant la signature `X-KPAY-Signature` du webhook (escrow/views.py),
-# configuré dans le dashboard KPay. Vide = pas de vérification de signature (dev/tests) ; la
-# re-vérification via l'API (verify_payment) reste la mitigation — même politique que
-# NOTCHPAY_WEBHOOK_HASH ci-dessous.
+# configuré dans le dashboard KPay. Obligatoire hors DEBUG (SPEC-03, R-24) : vide, tout webhook
+# KPay est refusé (401), et le check `escrow.E002` bloque le démarrage si KPay est actif.
 KPAY_WEBHOOK_SECRET = os.getenv("KPAY_WEBHOOK_SECRET", "")
 
-# NotchPay (agrégateur Mobile Money : MTN MoMo + Orange Money Cameroun) — fournisseur
-# historique, toujours supporté (voir PAYMENT_PROVIDER).
+# NotchPay (agrégateur Mobile Money : MTN MoMo + Orange Money Cameroun) — fournisseur actif
+# par défaut (voir PAYMENT_PROVIDER).
 NOTCHPAY_BASE_URL = os.getenv("NOTCHPAY_BASE_URL", "https://api.notchpay.co")
 NOTCHPAY_PUBLIC_KEY = os.getenv("NOTCHPAY_PUBLIC_KEY", "")
 NOTCHPAY_PRIVATE_KEY = os.getenv("NOTCHPAY_PRIVATE_KEY", "")
 # « Webhook hash » NotchPay : secret HMAC-SHA256 vérifiant la signature `x-notch-signature`
-# du webhook (escrow/views.py). Vide = pas de vérification de signature (dev/tests), la
-# re-vérification via l'API reste la mitigation. Voir REFACTOR_PLAN.md (PR 5).
+# du webhook (escrow/views.py). Obligatoire hors DEBUG (SPEC-03, R-24) : vide, tout webhook
+# NotchPay est refusé (401), et le check `escrow.E002` bloque le démarrage si NotchPay est
+# actif. En DEBUG seulement, vide = pas de vérification (dev local).
 NOTCHPAY_WEBHOOK_HASH = os.getenv("NOTCHPAY_WEBHOOK_HASH", "")
+
+# Contrôle du montant encaissé avant de créditer une commande (SPEC-03, R-27) :
+# "enforce" (défaut) : montant inférieur, devise différente ou montant absent de la réponse
+# fournisseur ⇒ collecte `failed`, commande non créditée, erreur loggée (Sentry). Montant
+# supérieur ⇒ commande créditée, erreur loggée pour rembourser l'excédent à la main.
+# "log" : les écarts sont seulement loggés, la commande est créditée comme avant. À utiliser
+# le temps de vérifier les noms de champs d'un fournisseur (ex. réactivation de KPay).
+COLLECT_AMOUNT_CHECK = os.getenv("COLLECT_AMOUNT_CHECK", "enforce").lower()
 
 # SMS OTP : "console" (défaut, log local, pas d'appel réseau — dev/tests) ou "twilio" (prod)
 SMS_BACKEND = os.getenv("SMS_BACKEND", "console")
