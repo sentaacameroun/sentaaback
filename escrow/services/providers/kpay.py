@@ -3,6 +3,7 @@ from django.conf import settings
 
 from .base import FLOW_REDIRECT
 from .base import FLOW_USSD
+from .base import is_definitive_refusal
 from .base import parse_provider_amount
 from .base import PaymentProviderClient
 from .base import PaymentProviderError
@@ -59,9 +60,11 @@ class KPayClient(PaymentProviderClient):
 
         if not response.ok:
             message = payload.get("message") if isinstance(payload, dict) else None
-            raise KPayError(
+            error = KPayError(
                 f"KPay error {response.status_code}: {message or response.text}"
             )
+            error.not_executed = is_definitive_refusal(response.status_code)
+            raise error
         return payload
 
     @staticmethod
@@ -69,7 +72,9 @@ class KPayClient(PaymentProviderClient):
         try:
             return _CHANNEL_TO_KPAY_PROVIDER[channel]
         except KeyError:
-            raise KPayError(f"Canal KPay non supporté : {channel!r}") from None
+            error = KPayError(f"Canal KPay non supporté : {channel!r}")
+            error.not_executed = True
+            raise error from None
 
     @staticmethod
     def _normalize_status(raw_status):

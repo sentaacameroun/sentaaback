@@ -16,7 +16,6 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
 from escrow.services.order_lifecycle import OrderLifecycleService
-from escrow.services.payouts import pay_courier_for_delivery
 from logistics.models import Delivery
 from logistics.permissions import IsAssignedCourier
 from logistics.permissions import IsCourier
@@ -198,13 +197,9 @@ class DeliveryViewSet(
             # coursier NE clôture PLUS la commande et NE libère PLUS les fonds au vendeur —
             # seule la confirmation acheteur (escrow.confirm_reception → complete_and_release)
             # le fait. C'est le correctif du double reversement (BLOQUANT #1) : les deux
-            # chemins ne convergent plus sur release_escrow_funds.
+            # chemins ne convergent plus sur le reversement vendeur. Le reversement du livreur
+            # est enregistré ici même, dans cette transaction (SPEC-02).
             OrderLifecycleService.mark_delivered(delivery.order_id, actor=request.user)
-
-        # Paiement du coursier hors transaction (appel réseau NotchPay, fail-soft) — ne
-        # bloque jamais la réponse au coursier. Reste garanti unique par la transition de
-        # statut de la livraison (in_transit → delivered, atomique + verrouillée ci-dessus).
-        pay_courier_for_delivery(delivery)
 
         return Response(self.get_serializer(delivery).data)
 

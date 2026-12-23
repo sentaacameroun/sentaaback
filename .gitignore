@@ -178,5 +178,5 @@ static_files/summernote/
 !.github/
 !.github/workflows/
 !.github/workflows/*.yml
-
+!.gitattributes
 **/*Zone.Identifier

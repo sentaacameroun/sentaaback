@@ -20,6 +20,7 @@ from common.admin import SentaaModelAdmin
 from common.images.admin import image_preview_html
 from users.forms import SentaaUserChangeForm
 from users.forms import SentaaUserCreationForm
+from users.models import PayoutAccount
 from users.models import User
 
 
@@ -171,6 +172,25 @@ class CustomUserAdmin(UserAdmin, SentaaModelAdmin):
             .update(courier_application_status="rejected")
         )
         self.message_user(request, f"{updated} candidature(s) refusée(s).")
+
+
+@admin.register(PayoutAccount)
+class PayoutAccountAdmin(SentaaModelAdmin):
+    """Consultation seule : changer un compte ici détournerait des reversements. Seul le
+    titulaire le modifie, avec un code envoyé sur le nouveau numéro."""
+
+    list_display = ("user", "operator", "msisdn", "verified_at", "is_default")
+    list_filter = ("operator", "is_default")
+    search_fields = ("msisdn", "user__phone_number", "user__last_name")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 # --- Admins fournis par Django et des paquets tiers -------------------------------------

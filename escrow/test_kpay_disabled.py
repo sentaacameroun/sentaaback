@@ -25,7 +25,6 @@ from escrow.services.providers import PaymentProviderError
 from escrow.services.providers import ProviderResult
 from escrow.services.providers import STATUS_SUCCESSFUL
 from escrow.tasks import reconcile_pending_collects
-from logistics.models import Delivery
 from marketplace.models import Category
 from marketplace.models import Listing
 from users.models import User
@@ -147,49 +146,6 @@ class KPayDisabledTests(_Fixtures, APITestCase):
         self.assertFalse(
             PaymentTransaction.objects.filter(order=order, status="pending").exists()
         )
-
-
-class PayoutWithoutActiveProviderTests(_Fixtures, TestCase):
-    def setUp(self):
-        self._fixtures("kpay-off-payout")
-
-    @override_settings(PAYMENT_PROVIDER="kpay", KPAY_ENABLED=False)
-    def test_release_records_a_retryable_failure_when_provider_disabled(self):
-        from escrow.services.payouts import release_escrow_funds
-
-        order = self._create_order(status="completed")
-
-        release_escrow_funds(order, idempotency_key=f"release:{order.id}")
-
-        failed = PaymentTransaction.objects.get(
-            order=order, transaction_type="withdraw"
-        )
-        self.assertEqual(failed.status, "failed")
-        # Sans clé d'idempotence ni référence : la réconciliation la reprendra.
-        self.assertIsNone(failed.idempotency_key)
-        self.assertIsNone(failed.external_ref)
-
-    @override_settings(PAYMENT_PROVIDER="kpay", KPAY_ENABLED=False)
-    def test_courier_payout_records_a_retryable_failure_when_provider_disabled(self):
-        from escrow.services.payouts import pay_courier_for_delivery
-
-        courier = User.objects.create_user(
-            phone_number="+237677400009",
-            first_name="Coursier",
-            last_name="T",
-            is_courier=True,
-        )
-        order = self._create_order(status="delivered")
-        delivery = Delivery.objects.create(order=order, courier=courier)
-
-        pay_courier_for_delivery(delivery)
-
-        failed = PaymentTransaction.objects.get(
-            order=order, transaction_type="courier_payout"
-        )
-        self.assertEqual(failed.status, "failed")
-        self.assertIsNone(failed.idempotency_key)
-        self.assertIsNone(failed.external_ref)
 
 
 class DisabledProviderCheckTests(TestCase):
