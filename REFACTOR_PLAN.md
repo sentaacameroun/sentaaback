@@ -588,6 +588,118 @@ un agent ne doit pas commencer une spec dont les décisions bloquantes ne sont p
 ici.
 
 - [ ] SPEC-01 — Cycle de vie de la commande et sorties d'escrow (P0, décisions produit requises)
+  - Décisions tranchées par le développeur (2026-12-23) :
+    - Décisions 1 et 2 (unicité, réservation) : **stock** (`Listing.quantity`), et
+      **plusieurs unités par commande**. Les unités sont retirées du stock dès la création de
+      la commande et remises si elle expire, est annulée, ou est remboursée avant expédition.
+    - Décision 3 (délais) : **30 min** pour payer, **72 h** pour expédier, **72 h** pour
+      confirmer la réception, avec un rappel à mi-délai. Réglables par variables
+      d'environnement.
+    - Décision 4 (litige) : ouvert par l'**acheteur seul**, entre la livraison et la
+      libération automatique, avec motif, message et photos ; tranché par le staff dans
+      l'admin, **tout ou rien** (vendeur payé, ou acheteur remboursé).
+    - Décision 5 (remboursement) : **tout, sauf la livraison effectuée**. Frais de service
+      toujours remboursés ; frais de livraison gardés seulement si le coursier a livré.
+    - Décision 6 (coursier) : payé **à la livraison** (inchangé).
+    - Décision 7 (livraison échouée) : course **reproposée une fois** à d'autres coursiers ;
+      au second échec, acheteur remboursé, retour de l'article géré par le staff.
+    - Décision 8 (offres) : une offre acceptée est valable **24 h** et ne sert qu'à **une
+      seule commande**.
+  - [ ] Implémentation (branche `feat/spec-01-order-lifecycle`, 2026-12-23).
+    - `OrderLifecycleService` : seul endroit qui écrit `Order.status` (vérifié par un test),
+      table `ALLOWED_TRANSITIONS`, une méthode par transition. Statuts ajoutés : `cancelled`,
+      `refund_pending` ; `received` supprimé. Verrous toujours dans le même ordre : commande,
+      livraison, annonce.
+    - `Order.deadline_at` : échéance de la prochaine action automatique, fixée à chaque
+      transition. Tâches `expire_unpaid_orders`, `refund_unshipped_orders`,
+      `check_overdue_deliveries`, `auto_release_delivered_orders` (`escrow/tasks.py`).
+    - Stock : `marketplace/stock.py`, seul endroit qui modifie `Listing.quantity`. Contrainte
+      `quantity >= 0` en base. Elle remplace la contrainte « une commande vivante par
+      annonce » de la spec, incompatible avec un stock. `Order.holds_stock` empêche de rendre
+      deux fois les mêmes unités.
+    - Remboursement : `Payout(kind="refund")`, vers le numéro qui a payé. Contrainte
+      `unique_settlement_per_order` : vendeur payé **ou** acheteur remboursé, jamais les deux.
+      Un paiement tardif sur une commande annulée est rendu en entier (clé
+      `refund_late:{collecte}`), la commande reste `cancelled`.
+    - Litige : `POST /api/orders/{id}/dispute/`, modèles `Dispute` et `DisputeImage` ; écran
+      admin « Litiges », permission dédiée `escrow.arbitrate_order`.
+    - Livraison échouée : `fail_delivery`. Le coursier qui a échoué ne peut pas reprendre la
+      course, le code de confirmation change. Action admin « Déclarer échouée » pour un
+      coursier injoignable.
+    - Choix faits pendant l'implémentation, **à confirmer** :
+      - L'expiration attend l'issue d'un paiement déjà lancé, jusqu'à ce que la
+        réconciliation ait interrogé le fournisseur (webhook perdu), plutôt que d'annuler puis
+        rembourser. Au pire (fournisseur muet), environ 2 h au lieu de 30 min.
+      - Une offre porte sur une quantité (`Offer.quantity`, 1 par défaut), à un prix par
+        unité ; elle ne s'applique qu'à une commande de cette quantité exacte. Sinon un prix
+        négocié pour 1 unité vaudrait pour 100.
+      - Frais de livraison inchangés quelle que soit la quantité (un trajet).
+      - L'offre est consommée même si la commande est annulée (lecture stricte de la
+        décision 8). Comme une 2e offre sur la même annonce est refusée (`unique_together`,
+        R-41, SPEC-04 lot 2), l'acheteur ne peut alors plus négocier.
+      - Commande expédiée puis silence du coursier : alerte au staff après 72 h (délai non
+        prévu par la spec), aucun mouvement d'argent. Course reproposée que personne ne
+        prend sous 72 h : remboursement.
+      - Rappel à mi-délai aussi pour le vendeur (push), avant le remboursement.
+      - Photos de litige sur le stockage privé des CV (bucket R2, dossier `disputes/`), et
+        non sur Cloudinary : elles peuvent montrer une adresse ou un visage.
+    - Fichiers hors de la liste de la spec, nécessaires : `marketplace/stock.py`,
+      `marketplace/serializers.py`, `views.py`, `admin.py` (stock, offres),
+      `escrow/services/payouts.py` (remboursement), `escrow/services/delivery_hooks.py`,
+      `logistics/models.py`, `services.py`, `serializers.py`, `admin.py` (réassignation),
+      `notifications/tasks.py` et ses modèles d'email (rappels),
+      `back_sentaa/dashboard.py`, `admin_ui.py`, `.env.example`.
+    - **Changements de contrat pour l'app Flutter** :
+      - Statuts de commande `cancelled` et `refund_pending` ; `received` n'existe plus.
+        Statut d'annonce `reserved`, statut de livraison `cancelled`.
+      - Commande : `quantity` à la création (1 par défaut) ; `unit_price`, `deadline_at`,
+        `dispute` en lecture. `item_price` est le total des unités.
+      - `POST /api/orders/{id}/cancel/` (acheteur, avant paiement) et
+        `POST /api/orders/{id}/dispute/` (multipart : `reason`, `description`, `images`).
+      - Annonce : `quantity`, fixée à la création puis **ignorée** par `PATCH`/`PUT` ;
+        `POST /api/listings/{id}/stock/` avec `{"change": n}` ajoute ou retire des unités.
+        `GET /api/listings/?seller=<son id>` montre aussi au vendeur ses annonces épuisées.
+        Offre : `quantity`, `expires_at`.
+      - `update-status`, `assign` et `confirm-delivery` peuvent répondre 409.
+    - Remboursement refusé (numéro fermé, ou inconnu) : le staff rembourse autrement puis le
+      déclare dans l'admin (« Remboursement fait à la main », permission `relaunch_payout`).
+    - Migrations `0015` à `0017` (escrow), `0005` (marketplace, logistics), répétées en aller
+      et retour sur une base d'essai avec un historique litigieux. Échéances comptées depuis
+      la migration. Une annonce déjà commandée passe à 0 exemplaire ; ses commandes non
+      payées en trop sont annulées.
+    - Revue `escrow-reviewer`, 1re passe (2026-12-23) : **changements demandés**, aucun point
+      bloquant. Corrigés : M1 (paiement à temps annulé si le webhook est perdu), M2
+      (remboursement refusé sans issue), M3 (stock écrasé en modifiant l'annonce), mineurs
+      1 à 8 (le 6 par une alerte seulement).
+    - 2e passe : **changements demandés**, corrigés : N1 (remboursement manuel ou relance
+      malgré un virement connu d'une seule tentative ; la relance de SPEC-02 avait la même
+      faille), N2 (une collecte en erreur bloquait la réconciliation et l'expiration).
+    - [x] 3e passe : **APPROUVÉ** (2026-12-23), ni bloquant ni majeur. `DEBUG=False pytest` :
+      506 passed, dont 69 dans `escrow/test_spec01_lifecycle.py` ; `ruff` et `black` propres.
+    - Exploitation : après 5 erreurs inattendues sur une collecte réellement payée, la commande
+      est annulée sans remboursement automatique (une ERROR Sentry à chaque essai). Remettre
+      `reconciliation_attempts` à 0 dans l'admin « Transactions » déclenche le remboursement.
+    - [ ] Pendant le déploiement : donner `view_dispute` et `arbitrate_order` aux groupes
+      staff habilités ; arrêter `celery_worker` et `celery_beat` avant la migration.
+      `ESCROW_PENDING_REMINDER_HOURS` et `RECEPTION_REMINDER_DAYS` disparaissent.
+    - [ ] À vérifier en sandbox : un remboursement réel vers le numéro de l'acheteur.
+  - Hors scope, relevé pendant l'implémentation :
+    - Reversements (SPEC-02), relevé par la 3e passe de revue :
+      - Deux réponses perdues de suite puis la première qui arrive : rattacher ce transfert
+        échoue en 500 (`unique_live_transaction_per_payout`). Clore d'abord l'autre tentative.
+      - La relance simple d'un échec certain n'interroge pas le fournisseur : si celui-ci
+        change d'avis, l'argent repart. Appeler `_refuse_if_alive` dans tous les cas.
+      - `_known_references` ignore `external_ref`, où l'ancien système rangeait la référence
+        (ces reversements restent protégés par `uncertain`).
+    - Un vendeur ne peut pas refuser une commande payée (il attend l'échéance), et un
+      acheteur ne peut pas annuler après paiement : non tranché par la spec.
+    - Rien ne limite le nombre de commandes non payées par acheteur : il peut bloquer le
+      stock d'une annonce par tranches de 30 min (SPEC-09).
+    - Le retour de l'article au vendeur (litige, échec) n'est pas suivi dans l'application :
+      seulement une alerte Sentry et `Delivery.previous_courier`.
+    - Course réassignée après récupération du colis : il est encore chez le premier coursier,
+      alors que le second est envoyé chez le vendeur. Le staff reçoit une alerte Sentry et
+      organise la remise ; aucun parcours dans l'application (décision produit).
 - [ ] SPEC-02 — Reversements fiables (P0)
   - Décisions tranchées par le développeur (2026-12-22) :
     - Décision 1 (compte de paiement) : numéro **distinct** du numéro de connexion, vérifié
@@ -645,8 +757,7 @@ ici.
     - Webhooks `transfer.*` toujours ignorés (`escrow/views.py`) : ils permettraient de
       rattacher seuls un transfert dont la réponse est perdue, et d'alerter sur
       `transfer.reversed`.
-    - Le remboursement (`kind = refund`) n'est pas créé : à ajouter avec SPEC-01, sa
-      destination étant le moyen de paiement de l'acheteur et non un `PayoutAccount`.
+    - Le remboursement (`kind = refund`) : ajouté par SPEC-01.
 - [ ] SPEC-03 — Encaissement et webhooks (P0)
   - Décisions tranchées par le développeur (2026-12-04) :
     - Décision 1 (écart de montant, R-27) : montant **supérieur** ⇒ commande créditée,

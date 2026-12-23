@@ -1,9 +1,9 @@
 """
-Reversements vendeur et livreur (SPEC-02).
+Reversements vendeur et livreur (SPEC-02), et remboursements de l'acheteur (SPEC-01).
 
 Un reversement est d'abord une INTENTION (`Payout`), enregistrée dans la transaction qui
-prend la décision métier (`request_seller_payout`, `request_courier_payout`). Elle est ensuite
-exécutée par la tâche `escrow.tasks.execute_payout`, seul chemin vers `initialize_transfer`.
+prend la décision métier (`request_seller_payout`, `request_courier_payout`,
+`request_order_refund`, `request_late_payment_refund`). Elle est ensuite exécutée par la tâche `escrow.tasks.execute_payout`, seul chemin vers `initialize_transfer`.
 
 Protection contre le double virement :
 
@@ -25,6 +25,7 @@ from django.conf import settings
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
+from phonenumber_field.phonenumber import to_python
 
 from escrow.models import PaymentTransaction
 from escrow.models import Payout
@@ -33,6 +34,7 @@ from escrow.services.providers import get_payment_client
 from escrow.services.providers import InvalidAmountError
 from escrow.services.providers import PaymentProviderError
 from escrow.services.providers import PaymentRejectedError
+from escrow.services.providers import ProviderResult
 from escrow.services.providers import STATUS_FAILED
 from escrow.services.providers import STATUS_SUCCESSFUL
 from notifications.tasks import send_push_notification_task
@@ -42,8 +44,21 @@ logger = logging.getLogger(__name__)
 
 CURRENCY = "XAF"
 
-_TRANSACTION_TYPES = {"seller": "withdraw", "courier": "courier_payout"}
-_DESCRIPTIONS = {"seller": "Reversement vendeur", "courier": "Reversement livreur"}
+_TRANSACTION_TYPES = {
+    "seller": "withdraw",
+    "courier": "courier_payout",
+    "refund": "refund",
+}
+_DESCRIPTIONS = {
+    "seller": "Reversement vendeur",
+    "courier": "Reversement livreur",
+    "refund": "Remboursement acheteur",
+}
+_PAID_MESSAGES = {
+    "seller": ("Paiement reçu", "Tu as été payé pour ton annonce"),
+    "courier": ("Paiement reçu", "Tu as été payé pour ta livraison"),
+    "refund": ("Remboursement reçu", "Ta commande a été remboursée"),
+}
 
 # Délais (minutes) selon le nombre d'essais déjà faits ; le dernier se répète.
 _RETRY_DELAYS = (15, 60, 180, 720)
@@ -78,6 +93,14 @@ def courier_payout_key(delivery_id):
     return f"courier_payout:{delivery_id}"
 
 
+def refund_key(order_id):
+    return f"refund:{order_id}"
+
+
+def late_refund_key(collect_id):
+    return f"refund_late:{collect_id}"
+
+
 def _enqueue(payout_id):
     """À la validation de la transaction seulement. `robust` : un broker indisponible ne fait
     pas échouer une clôture déjà commitée, la tâche planifiée reprendra l'intention."""
@@ -105,10 +128,35 @@ def default_payout_account(user_id):
     return PayoutAccount.objects.filter(user_id=user_id, is_default=True).first()
 
 
+def paying_collect(order):
+    """Collecte qui a payé la commande. Les paiements tardifs, rendus à part, sont exclus."""
+    return (
+        order.transactions.filter(transaction_type="collect", status="successful")
+        .exclude(refund__settles_order=False)
+        .order_by("created_at")
+        .first()
+    )
+
+
+def _destination(payout):
+    """(numéro, opérateur) à créditer, ou `None`. Un remboursement repart vers le numéro qui
+    a payé ; il est inconnu si l'acheteur a payé par page hébergée (carte)."""
+    if payout.kind == "refund":
+        collect = payout.refunded_collect
+        if not (collect and collect.phone_number and collect.channel):
+            return None
+        # Saisi librement au paiement ; les virements attendent un numéro international.
+        number = to_python(collect.phone_number, region="CM")
+        phone = number.as_e164 if number.is_valid() else collect.phone_number
+        return phone, collect.channel
+    account = payout.payout_account
+    return (str(account.msisdn), account.operator) if account else None
+
+
 # --- Intention ---------------------------------------------------------------------------
 
 
-def _request_payout(*, key, order, kind, beneficiary_id, amount):
+def _request_payout(*, key, order, kind, beneficiary_id, amount, **fields):
     if amount <= 0:
         logger.warning(
             "Aucun reversement %s pour order %s : montant nul", kind, order.id
@@ -120,8 +168,11 @@ def _request_payout(*, key, order, kind, beneficiary_id, amount):
             "order": order,
             "kind": kind,
             "beneficiary_id": beneficiary_id,
-            "payout_account": default_payout_account(beneficiary_id),
+            "payout_account": (
+                None if kind == "refund" else default_payout_account(beneficiary_id)
+            ),
             "amount": amount,
+            **fields,
         },
     )
     if created:
@@ -138,6 +189,38 @@ def request_seller_payout(order):
         kind="seller",
         beneficiary_id=order.listing.seller_id,
         amount=order.item_price - order.service_fee,
+        settles_order=True,
+    )
+
+
+def request_order_refund(order):
+    """Intention de rembourser l'acheteur : tout ce qu'il a payé, sauf les frais de livraison
+    si un coursier a livré (SPEC-01, décision 5). À appeler dans la transaction qui annule la
+    commande. No-op si elle existe déjà."""
+    amount = order.total_amount
+    if order.payouts.filter(kind="courier").exists():
+        amount -= order.shipping_fee
+    return _request_payout(
+        key=refund_key(order.id),
+        order=order,
+        kind="refund",
+        beneficiary_id=order.buyer_id,
+        amount=amount,
+        refunded_collect=paying_collect(order),
+        settles_order=True,
+    )
+
+
+def request_late_payment_refund(order, collect):
+    """Intention de rendre en entier un paiement arrivé sur une commande qui n'en attendait
+    plus. Sans effet sur la commande."""
+    return _request_payout(
+        key=late_refund_key(collect.id),
+        order=order,
+        kind="refund",
+        beneficiary_id=order.buyer_id,
+        amount=collect.amount,
+        refunded_collect=collect,
     )
 
 
@@ -232,12 +315,21 @@ def _claim(payout_id, client, unavailable_channels):
             )
             return None
 
-        account = payout.payout_account or default_payout_account(payout.beneficiary_id)
-        if account is None:
-            _hold(payout, Payout.HOLD_NO_ACCOUNT, _ACCOUNT_REMINDER_MINUTES)
+        if payout.kind != "refund" and payout.payout_account is None:
+            payout.payout_account = default_payout_account(payout.beneficiary_id)
+        destination = _destination(payout)
+        if destination is None:
+            if payout.kind == "refund":
+                _fail(
+                    payout,
+                    "numéro de l'acheteur inconnu (page hébergée) : à rembourser depuis le "
+                    "tableau de bord du fournisseur, puis à déclarer ici",
+                )
+            else:
+                _hold(payout, Payout.HOLD_NO_ACCOUNT, _ACCOUNT_REMINDER_MINUTES)
             return None
-        payout.payout_account = account
-        if account.operator in unavailable_channels:
+        phone_number, operator = destination
+        if operator in unavailable_channels:
             _hold(payout, Payout.HOLD_CHANNEL, _CHANNEL_RECHECK_MINUTES)
             return None
 
@@ -253,8 +345,8 @@ def _claim(payout_id, client, unavailable_channels):
             idempotency_key=reference,
             provider=client.name,
             amount=payout.amount,
-            channel=account.operator,
-            phone_number=str(account.msisdn),
+            channel=operator,
+            phone_number=phone_number,
             status="pending",
         )
         payout.status = Payout.STATUS_SUBMITTED
@@ -291,7 +383,11 @@ def _hold(payout, reason, minutes, notify=None):
     elif notify if notify is not None else payout.hold_reason != reason:
         _notify(
             payout,
-            "Paiement en attente",
+            (
+                "Remboursement en attente"
+                if payout.kind == "refund"
+                else "Paiement en attente"
+            ),
             "Ton opérateur est momentanément indisponible, le paiement partira dès son "
             "retour",
         )
@@ -414,7 +510,7 @@ def _record_refusal(txn_id, exc):
         elif rejected or isinstance(exc, InvalidAmountError):
             # Données refusées : renvoyer la même demande donnerait le même refus.
             _fail(payout, str(exc))
-            if getattr(exc, "recipient_refused", False):
+            if getattr(exc, "recipient_refused", False) and payout.kind != "refund":
                 _notify(
                     payout,
                     "Paiement refusé",
@@ -438,15 +534,11 @@ def _apply_status(payout, txn, result):
         payout.next_attempt_at = None
         payout.last_error = ""
         payout.save()
-        _notify(
-            payout,
-            "Paiement reçu",
-            (
-                "Tu as été payé pour ton annonce"
-                if payout.kind == "seller"
-                else "Tu as été payé pour ta livraison"
-            ),
-        )
+        if payout.kind == "refund" and payout.settles_order:
+            from escrow.services.order_lifecycle import OrderLifecycleService
+
+            OrderLifecycleService.mark_refunded(payout.order_id)
+        _notify(payout, *_PAID_MESSAGES[payout.kind])
         logger.info("Reversement %s payé (order %s)", payout.id, payout.order_id)
     elif result.status == STATUS_FAILED:
         txn.status = "failed"
@@ -641,6 +733,8 @@ def release_held_payouts(user_id):
             Payout.objects.select_for_update()
             .filter(beneficiary_id=user_id, status=Payout.STATUS_REQUESTED)
             .exclude(hold_reason="")
+            # Un remboursement ne dépend d'aucun compte de paiement.
+            .exclude(kind="refund")
         )
         for payout in held:
             payout.payout_account = account
@@ -657,17 +751,15 @@ def relaunch_payout(payout_id, actor, confirmed_not_sent=False):
     le fournisseur qu'aucun virement n'a abouti (`confirmed_not_sent`). L'attestation ne
     suffit pas si le fournisseur, réinterrogé, dit le contraire.
     """
-    checked_reference = Payout.objects.values_list("provider_reference", flat=True).get(
-        pk=payout_id
-    )
-    if confirmed_not_sent and checked_reference:
-        _refuse_if_alive(payout_id)
+    checked = _known_references(payout_id)
+    if confirmed_not_sent:
+        _refuse_if_alive(payout_id, checked)
 
     with transaction.atomic():
         payout = Payout.objects.select_for_update().get(pk=payout_id)
+        if _known_references(payout_id) != checked:
+            raise PayoutError("Ce reversement a changé d'état entre-temps")
         if payout.status == Payout.STATUS_SUBMITTED:
-            if payout.provider_reference != checked_reference:
-                raise PayoutError("Ce reversement a changé d'état entre-temps")
             grace = (
                 settings.PAYOUT_STUCK_ALERT_MINUTES
                 if payout.provider_reference
@@ -701,9 +793,10 @@ def relaunch_payout(payout_id, actor, confirmed_not_sent=False):
             txn.save(update_fields=["status", "payout", "raw_response"])
 
         # Le compte a pu être corrigé depuis (numéro refusé) : on prend l'actuel.
-        payout.payout_account = (
-            default_payout_account(payout.beneficiary_id) or payout.payout_account
-        )
+        if payout.kind != "refund":
+            payout.payout_account = (
+                default_payout_account(payout.beneficiary_id) or payout.payout_account
+            )
         payout.status = Payout.STATUS_REQUESTED
         payout.attempts = 0
         payout.uncertain = False
@@ -717,22 +810,90 @@ def relaunch_payout(payout_id, actor, confirmed_not_sent=False):
     return payout
 
 
-def _refuse_if_alive(payout_id):
-    """Réinterroge le fournisseur (hors transaction) avant de clore à la main un envoi dont
-    on connaît la référence. Fournisseur injoignable ou transfert introuvable : l'attestation
-    humaine fait foi."""
-    payout = Payout.objects.get(pk=payout_id)
-    try:
-        result = get_payment_client(payout.provider or None).verify_transfer(
-            payout.provider_reference
+def can_record_manual_refund(payout):
+    return payout.kind == "refund" and payout.status == Payout.STATUS_FAILED
+
+
+def record_manual_refund(
+    payout_id, actor, *, reference, note, confirmed_not_sent=False
+):
+    """Enregistre un remboursement fait hors de l'application (numéro de l'acheteur refusé ou
+    inconnu). Aucun virement n'est envoyé. Sans cette issue, la commande resterait
+    « remboursement en cours » pour toujours. S'il existe un doute sur un envoi passé
+    (`uncertain`), même attestation que pour une relance."""
+    checked = _known_references(payout_id)
+    _refuse_if_alive(payout_id, checked)
+    with transaction.atomic():
+        payout = Payout.objects.select_for_update().get(pk=payout_id)
+        if _known_references(payout_id) != checked:
+            raise PayoutError("Ce remboursement a changé d'état entre-temps")
+        if payout.uncertain and not confirmed_not_sent:
+            raise PayoutError(
+                "Vérifie d'abord chez le fournisseur qu'aucun virement n'est parti"
+            )
+        if not can_record_manual_refund(payout):
+            raise PayoutError("Seul un remboursement échoué se déclare fait à la main")
+        if PaymentTransaction.objects.filter(_with_reference(reference)).exists():
+            raise PayoutError(
+                "Cette référence est déjà utilisée par une autre transaction"
+            )
+        txn = PaymentTransaction(
+            order_id=payout.order_id,
+            payout=payout,
+            transaction_type="refund",
+            idempotency_key=f"{payout.idempotency_key}:manual",
+            provider_reference=reference,
+            amount=payout.amount,
         )
-    except PaymentProviderError:
-        return
-    if result.status == STATUS_SUCCESSFUL:
-        refresh_payout(payout_id)
-        raise PayoutError("Le fournisseur indique que ce virement a abouti")
-    if result.status != STATUS_FAILED:
-        raise PayoutError("Ce virement est toujours en cours chez le fournisseur")
+        raw = {"manual": True, "note": note, "recorded_by": str(actor.pk)}
+        payout.provider_reference = reference
+        _apply_status(
+            payout,
+            txn,
+            ProviderResult(
+                provider_reference=reference, status=STATUS_SUCCESSFUL, raw=raw
+            ),
+        )
+    logger.warning(
+        "Remboursement %s déclaré fait hors application par %s (référence %s)",
+        payout_id,
+        actor.pk,
+        reference,
+    )
+
+
+def _known_references(payout_id):
+    """(fournisseur, référence) de TOUS les virements connus de ce reversement. Une réponse
+    tardive n'est inscrite que sur sa tentative (`_record_late_result`)."""
+    payout = Payout.objects.get(pk=payout_id)
+    pairs = {(payout.provider, payout.provider_reference)}
+    pairs.update(payout.transactions.values_list("provider", "provider_reference"))
+    return {(provider, reference) for provider, reference in pairs if reference}
+
+
+def _refuse_if_alive(payout_id, references):
+    """Réinterroge le fournisseur (hors transaction) sur chaque virement connu avant de clore
+    ou de relancer à la main. Fournisseur injoignable ou transfert introuvable :
+    l'attestation humaine fait foi."""
+    for provider, reference in references:
+        try:
+            result = get_payment_client(provider or None).verify_transfer(reference)
+        except PaymentProviderError:
+            continue
+        if result.status == STATUS_SUCCESSFUL:
+            refresh_payout(payout_id)
+            # Échec annoncé puis démenti : plus de relance simple, et le transfert devient
+            # rattachable (`can_attach_transfer`).
+            Payout.objects.filter(pk=payout_id, status=Payout.STATUS_FAILED).update(
+                uncertain=True
+            )
+            raise PayoutError(
+                f"Le fournisseur indique que le virement {reference} a abouti"
+            )
+        if result.status != STATUS_FAILED:
+            raise PayoutError(
+                f"Le virement {reference} est toujours en cours chez le fournisseur"
+            )
 
 
 def can_attach_transfer(payout):
@@ -816,14 +977,14 @@ def attach_transfer(payout_id, provider_reference, result, actor):
         )
         if txn is None:
             # Virement parti sans laisser aucune ligne (crash de l'ancien système).
-            account = payout.payout_account
+            phone_number, operator = _destination(payout) or ("", "")
             txn = PaymentTransaction(
                 order_id=payout.order_id,
                 transaction_type=_TRANSACTION_TYPES[payout.kind],
                 provider=payout.provider or get_payment_client().name,
                 amount=payout.amount,
-                channel=account.operator if account else "",
-                phone_number=str(account.msisdn) if account else "",
+                channel=operator,
+                phone_number=phone_number,
             )
         txn.payout = payout
         txn.provider_reference = payout.provider_reference = provider_reference

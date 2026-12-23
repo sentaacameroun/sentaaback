@@ -3,6 +3,7 @@ import logging
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.db import transaction
+from django.utils import timezone
 
 from logistics.geo import haversine_km
 from logistics.models import Delivery
@@ -31,12 +32,43 @@ def create_delivery_for_order(order):
         },
     )
     if created:
-        from logistics.tasks import notify_nearby_couriers_task
-
-        transaction.on_commit(
-            lambda: notify_nearby_couriers_task.delay(str(delivery.id)), robust=True
-        )
+        _dispatch(delivery)
     return delivery
+
+
+def _dispatch(delivery):
+    from logistics.tasks import notify_nearby_couriers_task
+
+    transaction.on_commit(
+        lambda: notify_nearby_couriers_task.delay(str(delivery.id)), robust=True
+    )
+
+
+def reopen_delivery(delivery):
+    """Repropose à d'autres coursiers une course échouée (ligne verrouillée par l'appelant).
+    Le code de confirmation change : le coursier précédent ne peut plus s'en servir."""
+    delivery.previous_courier = delivery.courier
+    delivery.courier = None
+    delivery.status = "pending_assignment"
+    delivery.confirmation_code = Delivery.new_confirmation_code()
+    delivery.confirmation_attempts = 0
+    delivery.confirmation_locked_until = None
+    delivery.assigned_at = None
+    delivery.picked_up_at = None
+    delivery.courier_latitude = None
+    delivery.courier_longitude = None
+    delivery.courier_location_updated_at = None
+    delivery.save()
+    _dispatch(delivery)
+
+
+def cancel_delivery(order):
+    """Commande remboursée (verrouillée par l'appelant) : sa course n'a plus lieu d'être.
+    Une course déjà terminée (livrée ou échouée) reste telle quelle."""
+    Delivery.objects.filter(
+        order=order,
+        status__in=["pending_assignment", "assigned", "picked_up", "in_transit"],
+    ).update(status="cancelled", updated_at=timezone.now())
 
 
 def notify_nearby_couriers(delivery, radius_km=5, limit=5):
@@ -60,7 +92,7 @@ def notify_nearby_couriers(delivery, radius_km=5, limit=5):
         is_available=True,
         latitude__isnull=False,
         longitude__isnull=False,
-    )
+    ).exclude(pk=delivery.previous_courier_id)
     nearby = []
     for courier in candidates:
         distance = haversine_km(

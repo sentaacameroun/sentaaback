@@ -50,6 +50,7 @@ class ListingSerializer(serializers.ModelSerializer):
             "title",
             "description",
             "price",
+            "quantity",
             "city",
             "category",
             "category_name",
@@ -66,6 +67,18 @@ class ListingSerializer(serializers.ModelSerializer):
             "created_at",
         ]
         read_only_fields = ["seller", "status", "is_promoted"]
+        # Unités disponibles à la vente, hors commandes en cours. Fixées à la création, puis
+        # modifiées uniquement par l'action `stock` (voir `update`).
+        extra_kwargs = {"quantity": {"min_value": 1}}
+
+    def update(self, instance, validated_data):
+        # `quantity` ignorée : un formulaire renvoyé en entier remettrait en vente des unités
+        # déjà commandées. Et seuls les champs reçus sont écrits, pour la même raison.
+        validated_data.pop("quantity", None)
+        for name, value in validated_data.items():
+            setattr(instance, name, value)
+        instance.save(update_fields=[*validated_data, "updated_at"])
+        return instance
 
     def validate_price(self, value):
         if value <= 0:
@@ -85,6 +98,12 @@ class ListingSerializer(serializers.ModelSerializer):
         ).count()
 
 
+class StockChangeSerializer(serializers.Serializer):
+    """Unités à ajouter (positif) ou à retirer (négatif) du stock disponible."""
+
+    change = serializers.IntegerField(min_value=-1_000_000, max_value=1_000_000)
+
+
 class OfferSerializer(serializers.ModelSerializer):
     listing_title = serializers.ReadOnlyField(source="listing.title")
     seller = serializers.ReadOnlyField(source="listing.seller_id")
@@ -102,7 +121,9 @@ class OfferSerializer(serializers.ModelSerializer):
             "seller",
             "seller_name",
             "proposed_price",
+            "quantity",
             "status",
+            "expires_at",
             "last_offered_by",
             "message",
             "created_at",
@@ -112,10 +133,12 @@ class OfferSerializer(serializers.ModelSerializer):
             "id",
             "buyer",
             "status",
+            "expires_at",
             "last_offered_by",
             "created_at",
             "updated_at",
         ]
+        extra_kwargs = {"quantity": {"min_value": 1}}
 
     def validate_listing(self, value):
         if value.status != "active":
@@ -130,6 +153,10 @@ class OfferSerializer(serializers.ModelSerializer):
         if listing and listing.seller == buyer:
             raise serializers.ValidationError(
                 "Vous ne pouvez pas négocier votre propre annonce."
+            )
+        if listing and data.get("quantity", 1) > listing.quantity:
+            raise serializers.ValidationError(
+                {"quantity": f"Il ne reste que {listing.quantity} exemplaire(s)."}
             )
         return data
 

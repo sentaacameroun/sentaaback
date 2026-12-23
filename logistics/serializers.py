@@ -34,6 +34,8 @@ class DeliverySerializer(serializers.ModelSerializer):
             "delivered_at",
             "confirmation_attempts",
             "confirmation_locked_until",
+            "previous_courier",
+            "failed_attempts",
         ]
 
     def get_confirmation_code(self, obj):

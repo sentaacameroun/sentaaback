@@ -43,31 +43,65 @@ def send_push_notification_task(user_id, title, body, data=None):
     return send_push(user, title, body, data=data)
 
 
+def _past_half_delay(status, delay):
+    """Commandes dans `status` ayant dépassé la moitié de leur délai, avant l'échéance
+    (`Order.deadline_at`, fixée par OrderLifecycleService)."""
+    now = timezone.now()
+    return Order.objects.filter(
+        status=status, deadline_at__gt=now, deadline_at__lte=now + delay / 2
+    ).select_related("buyer", "listing")
+
+
+def _remind(order, field, *, user_id, title, body):
+    setattr(order, field, timezone.now())
+    order.save(update_fields=[field])
+    transaction.on_commit(
+        lambda: send_push_notification_task.delay(
+            user_id=user_id,
+            title=title,
+            body=body,
+            data={"type": "order", "id": str(order.id)},
+        )
+    )
+
+
 @shared_task
 def check_pending_escrow_payments():
-    threshold = timezone.now() - timedelta(hours=settings.ESCROW_PENDING_REMINDER_HOURS)
-    orders = Order.objects.filter(
-        status="pending",
-        payment_reminder_sent_at__isnull=True,
-        created_at__lt=threshold,
-    ).select_related("buyer", "listing")
+    """Rappel à l'acheteur, à mi-délai avant l'annulation d'une commande non payée."""
     count = 0
-    for order in orders:
+    for order in _past_half_delay(
+        "pending", timedelta(minutes=settings.ORDER_PAYMENT_MINUTES)
+    ).filter(payment_reminder_sent_at__isnull=True):
         try:
             send_payment_reminder(order)
         except Exception:
             logger.exception("Échec envoi rappel paiement pour order %s", order.id)
             continue
-        order.payment_reminder_sent_at = timezone.now()
-        order.save(update_fields=["payment_reminder_sent_at"])
         # En plus de l'email existant, jamais à la place (voir /push-reminders-integration).
-        transaction.on_commit(
-            lambda order=order: send_push_notification_task.delay(
-                user_id=order.buyer_id,
-                title="Rappel de paiement",
-                body="Ta commande est en attente de paiement",
-                data={"type": "order", "id": str(order.id)},
-            )
+        _remind(
+            order,
+            "payment_reminder_sent_at",
+            user_id=order.buyer_id,
+            title="Rappel de paiement",
+            body="Ta commande est en attente de paiement",
+        )
+        count += 1
+    return count
+
+
+@shared_task
+def check_pending_shipments():
+    """Rappel au vendeur, à mi-délai avant le remboursement d'une commande non expédiée."""
+    count = 0
+    for order in _past_half_delay(
+        "paid_escrow", timedelta(hours=settings.ORDER_SHIPPING_HOURS)
+    ).filter(shipping_reminder_sent_at__isnull=True):
+        _remind(
+            order,
+            "shipping_reminder_sent_at",
+            user_id=order.listing.seller_id,
+            title="Commande à expédier",
+            body="Une commande payée attend toujours son expédition",
         )
         count += 1
     return count
@@ -75,34 +109,24 @@ def check_pending_escrow_payments():
 
 @shared_task
 def check_pending_reception_confirmations():
-    threshold = timezone.now() - timedelta(days=settings.RECEPTION_REMINDER_DAYS)
-    # Flux en deux étapes (PR 3) : l'acheteur ne peut confirmer la réception qu'à partir
-    # de `delivered` (le coursier a fait `shipped → delivered`). Rappeler un acheteur dont
-    # la commande est encore `shipped` le pousserait vers une action qui renvoie 400.
-    # `updated_at` est tamponné au passage `delivered`, donc le seuil se mesure bien depuis
-    # la livraison. Voir escrow/services/order_lifecycle.py::complete_and_release.
-    orders = Order.objects.filter(
-        status="delivered",
-        reception_reminder_sent_at__isnull=True,
-        updated_at__lt=threshold,
-    ).select_related("buyer", "listing")
+    """Rappel à l'acheteur, à mi-délai avant la libération automatique des fonds. Seulement
+    à partir de `delivered` : avant, il ne peut pas encore confirmer."""
     count = 0
-    for order in orders:
+    for order in _past_half_delay(
+        "delivered", timedelta(hours=settings.ORDER_RECEPTION_HOURS)
+    ).filter(reception_reminder_sent_at__isnull=True):
         try:
             send_reception_reminder(order)
         except Exception:
             logger.exception("Échec envoi rappel réception pour order %s", order.id)
             continue
-        order.reception_reminder_sent_at = timezone.now()
-        order.save(update_fields=["reception_reminder_sent_at"])
         # En plus de l'email existant, jamais à la place (voir /push-reminders-integration).
-        transaction.on_commit(
-            lambda order=order: send_push_notification_task.delay(
-                user_id=order.buyer_id,
-                title="Rappel de réception",
-                body="Confirme la réception de ta commande",
-                data={"type": "order", "id": str(order.id)},
-            )
+        _remind(
+            order,
+            "reception_reminder_sent_at",
+            user_id=order.buyer_id,
+            title="Rappel de réception",
+            body="Confirme la réception de ta commande",
         )
         count += 1
     return count

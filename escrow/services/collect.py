@@ -7,7 +7,7 @@ du résultat vérifié par le fournisseur.
   (R-65), sans changement de comportement : la vue ne fait plus que permission, validation,
   appel au service et sérialisation.
 - `apply_verified_collect_result` : point d'entrée UNIQUE de la transition `pending` ->
-  `successful`/`failed` (+ `Order.status` -> `paid_escrow` sur succès) — appelé à la fois
+  `successful`/`failed` (+ `OrderLifecycleService.mark_paid` sur succès) — appelé à la fois
   par `escrow.views._CollectWebhookView._process` (webhook fournisseur), par
   `escrow.tasks.reconcile_pending_collects` (réconciliation Celery d'une collecte `pending`
   restée bloquée) et par `_resolve_stale_pending` ci-dessous. Factorisé ici pour ne JAMAIS
@@ -24,8 +24,9 @@ from django.db import IntegrityError
 from django.db import transaction
 from django.utils import timezone
 
+from escrow.models import Order
 from escrow.models import PaymentTransaction
-from escrow.services.delivery_hooks import on_order_paid
+from escrow.services.order_lifecycle import OrderLifecycleService
 from escrow.services.providers import FLOW_USSD
 from escrow.services.providers import get_payment_client
 from escrow.services.providers import PaymentProviderError
@@ -92,10 +93,16 @@ def _reserve_collect_slot(order, reference, channel, phone_number):
 
     Renvoie la ligne réservée (`status="pending"`, sans `provider`/`provider_reference` —
     l'appelant les complète une fois l'appel fournisseur résolu, succès ou échec), ou `None`
-    si le slot est resté occupé (course concurrente résiduelle, très rare).
+    si le slot est resté occupé (course concurrente résiduelle, très rare). Lève
+    `OrderNotPayable` si la commande a été annulée ou a expiré entre-temps : le verrou
+    empêche d'ouvrir un paiement pendant que `OrderLifecycleService.expire` l'annule.
     """
     try:
         with transaction.atomic():
+            locked = Order.objects.select_for_update().get(pk=order.pk)
+            expired = locked.deadline_at and locked.deadline_at <= timezone.now()
+            if locked.status != Order.Status.PENDING or expired:
+                raise OrderNotPayable()
             return PaymentTransaction.objects.create(
                 order=order,
                 transaction_type="collect",
@@ -183,7 +190,7 @@ class CollectService:
         par `InitiatePaymentSerializer`).
 
         Lève :
-        - `OrderNotPayable` : commande pas en attente de paiement, ou créditée à l'instant
+        - `OrderNotPayable` : commande pas en attente de paiement, délai dépassé, ou créditée à l'instant
           par la revérification d'une collecte périmée ;
         - `CollectVerificationPending` : collecte périmée invérifiable (R-23), laissée
           `pending` pour la réconciliation ;
@@ -396,8 +403,8 @@ def apply_verified_collect_result(txn, verified):
     AVANT d'appeler cette fonction (idempotence : la garde d'entrée reste chez l'appelant, dont
     les payloads/critères diffèrent — payload webhook vs boucle de réconciliation).
 
-    `txn.transaction_type == "collect"` gate la transition `Order.status -> paid_escrow` +
-    `on_order_paid` : comportement historique de `_CollectWebhookView._process` (préservé tel
+    `txn.transaction_type == "collect"` gate l'appel à `OrderLifecycleService.mark_paid`
+    (commande créditée, ou paiement remboursé si elle n'en attendait plus) : comportement historique de `_CollectWebhookView._process` (préservé tel
     quel), où `txn` est retrouvée par `external_ref` sans filtrer sur le type — un webhook
     fournisseur portant sur un `withdraw`/`courier_payout` peut donc, en théorie, atteindre
     cette fonction ; seule une collecte fait progresser la commande.
@@ -431,11 +438,7 @@ def apply_verified_collect_result(txn, verified):
         txn.save(update_fields=["status", "is_success", "raw_response"])
 
         if txn.transaction_type == "collect":
-            order = txn.order
-            order.status = "paid_escrow"
-            order.paid_at = timezone.now()
-            order.save(update_fields=["status", "paid_at"])
-            on_order_paid(order)
+            OrderLifecycleService.mark_paid(txn)
     elif verified.status == STATUS_FAILED:
         txn.status = "failed"
         txn.save(update_fields=["status", "raw_response"])

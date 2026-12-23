@@ -15,6 +15,8 @@ from rest_framework.views import APIView
 
 from escrow.models import Order
 from escrow.models import PaymentTransaction
+from escrow.serializers import DisputeCreateSerializer
+from escrow.serializers import DisputeSerializer
 from escrow.serializers import InitiatePaymentSerializer
 from escrow.serializers import OrderCreateSerializer
 from escrow.serializers import OrderSerializer
@@ -54,6 +56,9 @@ def _payment_response_payload(txn):
     return payload
 
 
+_NOT_DISPUTABLE = (
+    "Un litige s'ouvre après la livraison, avant la fin du délai de réclamation"
+)
 _NOT_PAYABLE = "Cette commande n'est pas en attente de paiement"
 
 # Traduction HTTP des refus de `CollectService.start` (codes et messages inchangés depuis
@@ -104,8 +109,10 @@ class OrderViewSet(
 
     def get_queryset(self):
         user = self.request.user
-        return Order.objects.filter(
-            models.Q(buyer=user) | models.Q(listing__seller=user)
+        return (
+            Order.objects.filter(models.Q(buyer=user) | models.Q(listing__seller=user))
+            .select_related("listing__seller", "dispute")
+            .prefetch_related("dispute__images")
         )
 
     @action(detail=True, methods=["post"])
@@ -167,10 +174,50 @@ class OrderViewSet(
         try:
             OrderLifecycleService.complete_and_release(order.id, actor=request.user)
         except OrderLifecycleError:
-            return Response(
-                {"error": "La commande n'a pas encore été livrée"}, status=400
+            message = (
+                "Un litige est en cours sur cette commande"
+                if order.status == Order.Status.DISPUTED
+                else "La commande n'a pas encore été livrée"
             )
+            return Response({"error": message}, status=400)
         return Response({"status": "Fonds libérés au vendeur"})
+
+    @extend_schema(request=None, responses={200: OrderSerializer})
+    @action(detail=True, methods=["post"])
+    def cancel(self, request, pk=None):
+        """Annulation par l'acheteur, tant que la commande n'est pas payée."""
+        order = self.get_object()
+        if order.buyer != request.user:
+            return Response({"error": "Action interdite"}, status=403)
+        try:
+            OrderLifecycleService.cancel(order.id, actor=request.user)
+        except OrderLifecycleError:
+            return Response(
+                {"error": "Cette commande est déjà payée, elle ne peut être annulée"},
+                status=400,
+            )
+        return Response(self.get_serializer(self.get_object()).data)
+
+    @extend_schema(request=DisputeCreateSerializer, responses={201: DisputeSerializer})
+    @action(detail=True, methods=["post"])
+    def dispute(self, request, pk=None):
+        """L'acheteur conteste une commande livrée : les fonds restent bloqués jusqu'à la
+        décision du staff. Envoi multipart si des photos (`images`) sont jointes."""
+        order = self.get_object()
+        if order.buyer != request.user:
+            return Response({"error": "Action interdite"}, status=403)
+        serializer = DisputeCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if order.status not in (Order.Status.DELIVERED, Order.Status.DISPUTED):
+            return Response({"error": _NOT_DISPUTABLE}, status=400)
+        try:
+            dispute = OrderLifecycleService.open_dispute(
+                order.id, request.user, **serializer.validated_data
+            )
+        except OrderLifecycleError:
+            return Response({"error": _NOT_DISPUTABLE}, status=400)
+        context = self.get_serializer_context()
+        return Response(DisputeSerializer(dispute, context=context).data, status=201)
 
 
 def _webhook_signature_ok(request, *, secret, header):

@@ -15,6 +15,8 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
+from escrow.models import Order
+from escrow.services.order_lifecycle import OrderLifecycleError
 from escrow.services.order_lifecycle import OrderLifecycleService
 from logistics.models import Delivery
 from logistics.permissions import IsAssignedCourier
@@ -37,6 +39,13 @@ TRANSITIONS = {
     "picked_up": {"in_transit", "failed"},
     "in_transit": {"failed"},
 }
+
+
+def _lock_delivery(delivery):
+    """Verrouille la commande puis la livraison (ordre commun à tout le projet, voir
+    escrow/services/order_lifecycle.py) et renvoie la livraison à jour."""
+    Order.objects.select_for_update().get(pk=delivery.order_id)
+    return Delivery.objects.select_for_update().get(pk=delivery.pk)
 
 
 class DeliveryViewSet(
@@ -83,17 +92,29 @@ class DeliveryViewSet(
         serializer = DeliveryAssignSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        delivery.courier = serializer.validated_data["courier"]
-        delivery.status = "assigned"
-        delivery.assigned_at = timezone.now()
-        delivery.save(update_fields=["courier", "status", "assigned_at"])
+        with transaction.atomic():
+            delivery = _lock_delivery(delivery)
+            if delivery.status not in ("pending_assignment", "assigned"):
+                return Response(
+                    {"error": "Cette livraison ne peut plus être assignée"}, status=409
+                )
+            delivery.courier = serializer.validated_data["courier"]
+            delivery.status = "assigned"
+            delivery.assigned_at = timezone.now()
+            delivery.save(update_fields=["courier", "status", "assigned_at"])
         return Response(self.get_serializer(delivery).data)
 
     @action(detail=True, methods=["post"])
     def claim(self, request, pk=None):
-        updated = Delivery.objects.filter(
-            pk=pk, status="pending_assignment", courier__isnull=True
-        ).update(courier=request.user, status="assigned", assigned_at=timezone.now())
+        updated = (
+            Delivery.objects.filter(
+                pk=pk, status="pending_assignment", courier__isnull=True
+            )
+            # Une course échouée est proposée à d'AUTRES coursiers (SPEC-01, R-09).
+            .exclude(previous_courier=request.user).update(
+                courier=request.user, status="assigned", assigned_at=timezone.now()
+            )
+        )
         if not updated:
             return Response(
                 {"error": "Cette livraison n'est plus disponible."}, status=409
@@ -116,30 +137,40 @@ class DeliveryViewSet(
         serializer.is_valid(raise_exception=True)
         new_status = serializer.validated_data["status"]
 
-        allowed = TRANSITIONS.get(delivery.status, set())
-        if new_status not in allowed:
+        notes = serializer.validated_data.get("notes")
+
+        try:
+            with transaction.atomic():
+                delivery = _lock_delivery(delivery)
+                if delivery.courier_id != request.user.id:
+                    # Course reprise ou réassignée entre la lecture et le verrou.
+                    return Response({"error": "Action interdite"}, status=403)
+                if new_status not in TRANSITIONS.get(delivery.status, set()):
+                    return Response(
+                        {
+                            "error": f"Transition {delivery.status} -> {new_status} "
+                            "non autorisée"
+                        },
+                        status=400,
+                    )
+                if new_status == "failed":
+                    delivery = OrderLifecycleService.fail_delivery(
+                        delivery.pk, actor=request.user, notes=notes
+                    )
+                else:
+                    delivery.status = new_status
+                    if notes is not None:
+                        delivery.notes = notes
+                    if new_status == "picked_up":
+                        delivery.picked_up_at = timezone.now()
+                        OrderLifecycleService.mark_shipped(
+                            delivery.order_id, actor=request.user
+                        )
+                    delivery.save()
+        except OrderLifecycleError:
             return Response(
-                {
-                    "error": f"Transition {delivery.status} -> {new_status} non autorisée"
-                },
-                status=400,
+                {"error": "Le statut de la commande ne le permet pas"}, status=409
             )
-
-        delivery.status = new_status
-        update_fields = ["status"]
-        if "notes" in serializer.validated_data:
-            delivery.notes = serializer.validated_data["notes"]
-            update_fields.append("notes")
-
-        now = timezone.now()
-        if new_status == "picked_up":
-            delivery.picked_up_at = now
-            update_fields.append("picked_up_at")
-            order = delivery.order
-            order.status = "shipped"
-            order.save(update_fields=["status"])
-
-        delivery.save(update_fields=update_fields)
         return Response(self.get_serializer(delivery).data)
 
     @action(detail=True, methods=["post"], url_path="confirm-delivery")
@@ -162,44 +193,53 @@ class DeliveryViewSet(
         serializer.is_valid(raise_exception=True)
         code = serializer.validated_data["code"]
 
-        with transaction.atomic():
-            delivery = Delivery.objects.select_for_update().get(pk=delivery.pk)
-            if delivery.status != "in_transit":
-                return Response(
-                    {"error": "La livraison n'est pas en cours de livraison"},
-                    status=400,
-                )
-            if (
-                delivery.confirmation_locked_until
-                and delivery.confirmation_locked_until > timezone.now()
-            ):
-                return Response(
-                    {"error": "Trop de tentatives, réessaie plus tard"}, status=429
-                )
-
-            if not secrets.compare_digest(code, delivery.confirmation_code):
-                delivery.confirmation_attempts += 1
-                update_fields = ["confirmation_attempts"]
-                if delivery.confirmation_attempts >= CONFIRMATION_MAX_ATTEMPTS:
-                    delivery.confirmation_locked_until = timezone.now() + timedelta(
-                        minutes=CONFIRMATION_LOCKOUT_MINUTES
+        try:
+            with transaction.atomic():
+                delivery = _lock_delivery(delivery)
+                if delivery.courier_id != request.user.id:
+                    return Response({"error": "Action interdite"}, status=403)
+                if delivery.status != "in_transit":
+                    return Response(
+                        {"error": "La livraison n'est pas en cours de livraison"},
+                        status=400,
                     )
-                    update_fields.append("confirmation_locked_until")
-                delivery.save(update_fields=update_fields)
-                return Response({"error": "Code invalide"}, status=400)
+                if (
+                    delivery.confirmation_locked_until
+                    and delivery.confirmation_locked_until > timezone.now()
+                ):
+                    return Response(
+                        {"error": "Trop de tentatives, réessaie plus tard"}, status=429
+                    )
 
-            now = timezone.now()
-            delivery.status = "delivered"
-            delivery.delivered_at = now
-            delivery.save(update_fields=["status", "delivered_at"])
+                if not secrets.compare_digest(code, delivery.confirmation_code):
+                    delivery.confirmation_attempts += 1
+                    update_fields = ["confirmation_attempts"]
+                    if delivery.confirmation_attempts >= CONFIRMATION_MAX_ATTEMPTS:
+                        delivery.confirmation_locked_until = timezone.now() + timedelta(
+                            minutes=CONFIRMATION_LOCKOUT_MINUTES
+                        )
+                        update_fields.append("confirmation_locked_until")
+                    delivery.save(update_fields=update_fields)
+                    return Response({"error": "Code invalide"}, status=400)
 
-            # Point d'entrée unique du cycle de vie commande : shipped → delivered. Le
-            # coursier NE clôture PLUS la commande et NE libère PLUS les fonds au vendeur —
-            # seule la confirmation acheteur (escrow.confirm_reception → complete_and_release)
-            # le fait. C'est le correctif du double reversement (BLOQUANT #1) : les deux
-            # chemins ne convergent plus sur le reversement vendeur. Le reversement du livreur
-            # est enregistré ici même, dans cette transaction (SPEC-02).
-            OrderLifecycleService.mark_delivered(delivery.order_id, actor=request.user)
+                now = timezone.now()
+                delivery.status = "delivered"
+                delivery.delivered_at = now
+                delivery.save(update_fields=["status", "delivered_at"])
+
+                # Point d'entrée unique du cycle de vie commande : shipped → delivered. Le
+                # coursier NE clôture PLUS la commande et NE libère PLUS les fonds au vendeur —
+                # seuls la confirmation acheteur (`complete_and_release`), l'échéance ou la
+                # résolution d'un litige le font. C'est le correctif du double reversement (BLOQUANT #1) : les deux
+                # chemins ne convergent plus sur le reversement vendeur. Le reversement du livreur
+                # est enregistré ici même, dans cette transaction (SPEC-02).
+                OrderLifecycleService.mark_delivered(
+                    delivery.order_id, actor=request.user
+                )
+        except OrderLifecycleError:
+            return Response(
+                {"error": "Le statut de la commande ne le permet pas"}, status=409
+            )
 
         return Response(self.get_serializer(delivery).data)
 

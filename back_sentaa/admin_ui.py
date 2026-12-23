@@ -19,6 +19,7 @@ SIDEBAR_GROUPS = (
             ("Commandes", "shopping_bag", "escrow.Order"),
             ("Transactions", "account_balance_wallet", "escrow.PaymentTransaction"),
             ("Reversements", "payments", "escrow.Payout"),
+            ("Litiges", "gavel", "escrow.Dispute"),
             ("Livraisons", "local_shipping", "logistics.Delivery"),
             ("Annonces", "storefront", "marketplace.Listing"),
             ("Offres d'emploi", "work", "jobs.JobOffer"),
@@ -79,8 +80,8 @@ def changelist_url(model_label, query=""):
 
 def _badge_count(model_label):
     """Nombre d'éléments en attente d'une action humaine, affiché à côté du menu."""
-    if model_label == "escrow.Order":
-        return apps.get_model(model_label).objects.filter(status="disputed").count()
+    if model_label == "escrow.Dispute":
+        return apps.get_model(model_label).objects.filter(decision="").count()
     if model_label == "users.User":
         return (
             apps.get_model(model_label)

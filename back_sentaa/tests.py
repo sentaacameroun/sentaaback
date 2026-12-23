@@ -10,6 +10,7 @@ from django.urls import reverse
 
 from back_sentaa.admin_ui import SIDEBAR_GROUPS
 from back_sentaa.dashboard import format_money
+from escrow.models import Dispute
 from escrow.models import Order
 from escrow.models import Payout
 from jobs.models import JobApplication
@@ -66,6 +67,9 @@ class AdminTestData(TestCase):
                 ("refunded", "600000"),
             )
         }
+        cls.dispute = Dispute.objects.create(
+            order=cls.orders["disputed"], reason="damaged", description="Écran cassé"
+        )
         cls.payout = Payout.objects.create(
             order=cls.orders["completed"],
             kind="seller",
@@ -253,6 +257,7 @@ class AdminScreensTests(AdminTestData):
             self.delivery,
             self.job,
             self.application,
+            self.dispute,
         ):
             meta = obj._meta
             with self.subTest(model=meta.label):

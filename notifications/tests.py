@@ -27,9 +27,17 @@ from notifications.services.unsubscribe import generate_unsubscribe_token
 from notifications.tasks import check_pending_escrow_payments
 from notifications.tasks import check_pending_job_applications
 from notifications.tasks import check_pending_reception_confirmations
+from notifications.tasks import check_pending_shipments
 from notifications.tasks import send_push_notification_task
 from notifications.tasks import send_weekly_newsletter
 from users.models import User
+
+
+def _near_deadline(order, **remaining):
+    """Plus de la moitié du délai est écoulée, l'échéance n'est pas passée."""
+    Order.objects.filter(id=order.id).update(
+        deadline_at=timezone.now() + timedelta(**remaining)
+    )
 
 
 class NotificationTasksTests(TestCase):
@@ -56,7 +64,6 @@ class NotificationTasksTests(TestCase):
         )
 
     def test_check_pending_escrow_payments_sends_and_dedupes(self):
-        old = timezone.now() - timedelta(hours=48)
         order = Order.objects.create(
             buyer=self.buyer,
             listing=self.listing,
@@ -65,7 +72,7 @@ class NotificationTasksTests(TestCase):
             total_amount=1030,
             status="pending",
         )
-        Order.objects.filter(id=order.id).update(created_at=old)
+        _near_deadline(order, minutes=10)
 
         sent = check_pending_escrow_payments()
         self.assertEqual(sent, 1)
@@ -81,7 +88,6 @@ class NotificationTasksTests(TestCase):
     def test_check_pending_reception_confirmations(self):
         # L'acheteur ne peut confirmer la réception qu'à partir de `delivered` (flux en
         # deux étapes, PR 3) : c'est donc ce statut que le rappel doit cibler.
-        old = timezone.now() - timedelta(days=10)
         order = Order.objects.create(
             buyer=self.buyer,
             listing=self.listing,
@@ -90,7 +96,7 @@ class NotificationTasksTests(TestCase):
             total_amount=1030,
             status="delivered",
         )
-        Order.objects.filter(id=order.id).update(updated_at=old)
+        _near_deadline(order, hours=30)
 
         sent = check_pending_reception_confirmations()
         self.assertEqual(sent, 1)
@@ -98,11 +104,58 @@ class NotificationTasksTests(TestCase):
         order.refresh_from_db()
         self.assertIsNotNone(order.reception_reminder_sent_at)
 
+    def test_no_reminder_before_half_the_delay_nor_after_the_deadline(self):
+        for status, field, task, early in (
+            ("pending", "payment", check_pending_escrow_payments, {"minutes": 20}),
+            ("paid_escrow", "shipping", check_pending_shipments, {"hours": 40}),
+            (
+                "delivered",
+                "reception",
+                check_pending_reception_confirmations,
+                {"hours": 40},
+            ),
+        ):
+            order = Order.objects.create(
+                buyer=self.buyer,
+                listing=self.listing,
+                item_price=1000,
+                service_fee=30,
+                total_amount=1030,
+                status=status,
+            )
+            for remaining in (early, {"minutes": -1}):
+                _near_deadline(order, **remaining)
+                self.assertEqual(task(), 0, (status, remaining))
+            order.refresh_from_db()
+            self.assertIsNone(getattr(order, f"{field}_reminder_sent_at"))
+
+    @patch("notifications.tasks.send_push_notification_task.delay")
+    def test_seller_is_reminded_once_to_ship(self, mock_delay):
+        order = Order.objects.create(
+            buyer=self.buyer,
+            listing=self.listing,
+            item_price=1000,
+            service_fee=30,
+            total_amount=1030,
+            status="paid_escrow",
+        )
+        _near_deadline(order, hours=30)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertEqual(check_pending_shipments(), 1)
+            self.assertEqual(check_pending_shipments(), 0)
+
+        mock_delay.assert_called_once_with(
+            user_id=self.seller.id,
+            title="Commande à expédier",
+            body="Une commande payée attend toujours son expédition",
+            data={"type": "order", "id": str(order.id)},
+        )
+
     def test_shipped_order_not_reminded_for_reception(self):
         # Régression : une commande encore `shipped` (coursier n'a pas confirmé la
         # livraison) ne doit PAS déclencher de rappel de réception — l'acheteur ne peut
         # pas encore confirmer (confirm_reception renverrait 400).
-        old = timezone.now() - timedelta(days=10)
         order = Order.objects.create(
             buyer=self.buyer,
             listing=self.listing,
@@ -111,7 +164,7 @@ class NotificationTasksTests(TestCase):
             total_amount=1030,
             status="shipped",
         )
-        Order.objects.filter(id=order.id).update(updated_at=old)
+        _near_deadline(order, hours=30)
 
         sent = check_pending_reception_confirmations()
         self.assertEqual(sent, 0)
@@ -140,7 +193,6 @@ class NotificationTasksTests(TestCase):
     def test_check_pending_escrow_payments_also_sends_push(self, mock_delay):
         """BE-PUSH-3 : le rappel de paiement déclenche le push EN PLUS de l'email
         existant, jamais à la place."""
-        old = timezone.now() - timedelta(hours=48)
         order = Order.objects.create(
             buyer=self.buyer,
             listing=self.listing,
@@ -149,7 +201,7 @@ class NotificationTasksTests(TestCase):
             total_amount=1030,
             status="pending",
         )
-        Order.objects.filter(id=order.id).update(created_at=old)
+        _near_deadline(order, minutes=10)
 
         with self.captureOnCommitCallbacks(execute=True):
             sent = check_pending_escrow_payments()
@@ -172,7 +224,6 @@ class NotificationTasksTests(TestCase):
         # exercer le vrai chemin de code, sans dépendre d'un broker Celery dans les tests.
         # Le service (BE-PUSH-1) doit déjà gérer 0 destinataire comme un no-op : ce test
         # vérifie que c'est bien le cas, sans dupliquer cette garde dans la tâche de rappel.
-        old = timezone.now() - timedelta(hours=48)
         order = Order.objects.create(
             buyer=self.buyer,
             listing=self.listing,
@@ -181,7 +232,7 @@ class NotificationTasksTests(TestCase):
             total_amount=1030,
             status="pending",
         )
-        Order.objects.filter(id=order.id).update(created_at=old)
+        _near_deadline(order, minutes=10)
 
         with patch(
             "notifications.tasks.send_push_notification_task.delay",
@@ -197,7 +248,6 @@ class NotificationTasksTests(TestCase):
 
     @patch("notifications.tasks.send_push_notification_task.delay")
     def test_check_pending_reception_confirmations_also_sends_push(self, mock_delay):
-        old = timezone.now() - timedelta(days=10)
         order = Order.objects.create(
             buyer=self.buyer,
             listing=self.listing,
@@ -206,7 +256,7 @@ class NotificationTasksTests(TestCase):
             total_amount=1030,
             status="delivered",
         )
-        Order.objects.filter(id=order.id).update(updated_at=old)
+        _near_deadline(order, hours=30)
 
         with self.captureOnCommitCallbacks(execute=True):
             sent = check_pending_reception_confirmations()

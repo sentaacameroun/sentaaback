@@ -1,6 +1,7 @@
 """
 Tâches planifiées de l'escrow : exécution et suivi des reversements (SPEC-02), réconciliation
-des collectes. La logique des reversements vit dans `escrow/services/payouts.py`.
+des collectes, échéances des commandes (SPEC-01). La logique vit dans
+`escrow/services/payouts.py` et `escrow/services/order_lifecycle.py`.
 """
 
 import logging
@@ -13,14 +14,19 @@ from django.db.models import F
 from django.db.models import Q
 from django.utils import timezone
 
+from escrow.models import Order
 from escrow.models import PaymentTransaction
 from escrow.models import Payout
 from escrow.services import payouts
 from escrow.services.collect import apply_verified_collect_result
+from escrow.services.order_lifecycle import OrderLifecycleService
 from escrow.services.providers import get_payment_client
 from escrow.services.providers import PaymentProviderError
 
 logger = logging.getLogger(__name__)
+
+# Commandes traitées par passage et par tâche ; le reste attend le passage suivant.
+DEADLINE_BATCH = 200
 
 
 @shared_task
@@ -108,71 +114,144 @@ def reconcile_pending_collects():
 
     resolved = 0
     for txn in stuck:
-        # Même fournisseur que celui ayant réellement traité la collecte (voir
-        # payouts.refresh_payout pour la justification : PAYMENT_PROVIDER a pu changer
-        # depuis la création de cette ligne).
-        client = get_payment_client(txn.provider or None)
         try:
-            result = client.verify_payment(txn.provider_reference)
-        except PaymentProviderError:
+            resolved += _reconcile_collect(txn, max_attempts)
+        except Exception:
+            # Une collecte en erreur ne bloque pas les suivantes, et compte comme une
+            # vérification : l'expiration de sa commande attend ce compteur
+            # (`order_lifecycle._payment_may_still_succeed`).
             attempts = _bump_attempts(txn.pk)
-            logger.warning(
-                "Réconciliation collecte : verify_payment (%s) a échoué pour %s (ref %s, "
-                "tentative %s/%s)",
-                client.name,
+            logger.exception(
+                "Réconciliation collecte : erreur inattendue pour %s (order %s, ref %s, "
+                "tentative %s/%s) — vérifier le paiement chez le fournisseur",
                 txn.id,
+                txn.order_id,
                 txn.provider_reference,
                 attempts,
                 max_attempts,
             )
-            if attempts >= max_attempts:
-                logger.error(
-                    "Réconciliation collecte : paiement %s injoignable après %s tentatives "
-                    "(ref %s, order %s) — intervention manuelle requise",
-                    txn.id,
-                    attempts,
-                    txn.provider_reference,
-                    txn.order_id,
-                )
-            continue
+    return resolved
 
-        with transaction.atomic():
-            locked = PaymentTransaction.objects.select_for_update().get(pk=txn.pk)
-            if locked.status != "pending":
-                # Résolue entre-temps (webhook, ou reprise par l'acheteur) : idempotent.
-                continue
-            locked.reconciliation_attempts += 1
-            locked.save(update_fields=["reconciliation_attempts"])
-            # Point d'entrée unique de la transition pending -> successful/failed (+
-            # paid_escrow), partagé avec le webhook — voir escrow/services/collect.py.
-            apply_verified_collect_result(locked, result)
-            final_status = locked.status
-            attempts_after = locked.reconciliation_attempts
-            amount_refused = final_status == "failed" and "amount_mismatch" in (
-                locked.raw_response or {}
-            )
 
-        if final_status in ("successful", "failed"):
-            resolved += 1
-            if amount_refused:
-                # Déjà loggé en détail par apply_verified_collect_result (SPEC-03, R-27) :
-                # paiement reçu mais insuffisant, à rembourser — pas un échec fournisseur.
-                pass
-            elif final_status == "failed":
-                logger.error(
-                    "Réconciliation collecte : paiement %s marqué FAILED par le fournisseur "
-                    "(order %s, ref %s) — l'acheteur doit retenter",
-                    txn.id,
-                    txn.order_id,
-                    txn.provider_reference,
-                )
-        elif attempts_after >= max_attempts:
+def _reconcile_collect(txn, max_attempts):
+    """Vérifie une collecte chez son fournisseur. Renvoie `True` si son issue est connue."""
+    # Même fournisseur que celui ayant réellement traité la collecte (voir
+    # payouts.refresh_payout pour la justification : PAYMENT_PROVIDER a pu changer
+    # depuis la création de cette ligne).
+    client = get_payment_client(txn.provider or None)
+    try:
+        result = client.verify_payment(txn.provider_reference)
+    except PaymentProviderError:
+        attempts = _bump_attempts(txn.pk)
+        logger.warning(
+            "Réconciliation collecte : verify_payment (%s) a échoué pour %s (ref %s, "
+            "tentative %s/%s)",
+            client.name,
+            txn.id,
+            txn.provider_reference,
+            attempts,
+            max_attempts,
+        )
+        if attempts >= max_attempts:
             logger.error(
-                "Réconciliation collecte : paiement %s toujours 'pending' après %s "
-                "tentatives (order %s, ref %s) — intervention manuelle requise",
+                "Réconciliation collecte : paiement %s injoignable après %s tentatives "
+                "(ref %s, order %s) — intervention manuelle requise",
                 txn.id,
-                attempts_after,
+                attempts,
+                txn.provider_reference,
+                txn.order_id,
+            )
+        return False
+
+    with transaction.atomic():
+        locked = PaymentTransaction.objects.select_for_update().get(pk=txn.pk)
+        if locked.status != "pending":
+            # Résolue entre-temps (webhook, ou reprise par l'acheteur) : idempotent.
+            return False
+        locked.reconciliation_attempts += 1
+        locked.save(update_fields=["reconciliation_attempts"])
+        # Point d'entrée unique de la transition pending -> successful/failed (+
+        # paid_escrow), partagé avec le webhook — voir escrow/services/collect.py.
+        apply_verified_collect_result(locked, result)
+        final_status = locked.status
+        attempts_after = locked.reconciliation_attempts
+        amount_refused = final_status == "failed" and "amount_mismatch" in (
+            locked.raw_response or {}
+        )
+
+    if final_status in ("successful", "failed"):
+        if amount_refused:
+            # Déjà loggé en détail par apply_verified_collect_result (SPEC-03, R-27) :
+            # paiement reçu mais insuffisant, à rembourser — pas un échec fournisseur.
+            pass
+        elif final_status == "failed":
+            logger.error(
+                "Réconciliation collecte : paiement %s marqué FAILED par le fournisseur "
+                "(order %s, ref %s) — l'acheteur doit retenter",
+                txn.id,
                 txn.order_id,
                 txn.provider_reference,
             )
-    return resolved
+    elif attempts_after >= max_attempts:
+        logger.error(
+            "Réconciliation collecte : paiement %s toujours 'pending' après %s "
+            "tentatives (order %s, ref %s) — intervention manuelle requise",
+            txn.id,
+            attempts_after,
+            txn.order_id,
+            txn.provider_reference,
+        )
+    return final_status in ("successful", "failed")
+
+
+def _process_due_orders(status, handler):
+    """
+    Applique `handler` (méthode du service) aux commandes de ce statut dont l'échéance est
+    passée. Le service revérifie statut et échéance sous verrou : une tâche exécutée deux
+    fois, ou en même temps qu'une action de l'utilisateur, est sans effet.
+    """
+    due = Order.objects.filter(status=status, deadline_at__lte=timezone.now())
+    processed = 0
+    for pk in list(
+        due.order_by("deadline_at").values_list("pk", flat=True)[:DEADLINE_BATCH]
+    ):
+        try:
+            order = handler(pk)
+        except Exception:
+            # Une commande en erreur ne bloque pas les suivantes. L'ERROR alerte Sentry, qui
+            # regroupe les répétitions.
+            logger.exception("Order %s : échéance '%s' non traitée", pk, status)
+            continue
+        processed += order.status != status
+    return processed
+
+
+@shared_task
+def expire_unpaid_orders():
+    """Annule les commandes non payées à temps et remet leurs unités en vente."""
+    return _process_due_orders(Order.Status.PENDING, OrderLifecycleService.expire)
+
+
+@shared_task
+def refund_unshipped_orders():
+    """Rembourse les commandes payées que le vendeur n'a pas expédiées à temps."""
+    return _process_due_orders(
+        Order.Status.PAID_ESCROW, OrderLifecycleService.refund_unshipped
+    )
+
+
+@shared_task
+def check_overdue_deliveries():
+    """Commandes expédiées et toujours pas livrées : remboursement si plus aucun coursier
+    n'a la course, alerte au staff sinon."""
+    return _process_due_orders(
+        Order.Status.SHIPPED, OrderLifecycleService.handle_overdue_delivery
+    )
+
+
+@shared_task
+def auto_release_delivered_orders():
+    """Paie le vendeur quand l'acheteur n'a ni confirmé ni contesté à temps."""
+    return _process_due_orders(
+        Order.Status.DELIVERED, OrderLifecycleService.auto_release
+    )

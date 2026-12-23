@@ -3,6 +3,7 @@ import uuid
 from django.conf import settings
 from django.db import models
 
+from jobs.storage import get_private_storage
 from marketplace.models import Listing
 
 
@@ -11,19 +12,21 @@ class Order(models.Model):
     Gère le cycle de vie contractuel entre acheteur et vendeur.
     """
 
-    STATUS_CHOICES = (
-        ("pending", "En attente de paiement"),
-        ("paid_escrow", "Payé (Fonds bloqués)"),
-        ("shipped", "Expédié"),
-        # Étape intermédiaire (PR 3) : le coursier a livré (code saisi), mais les fonds
-        # ne sont pas encore libérés. Seule la confirmation acheteur (complete_and_release)
-        # fait passer delivered → completed. Voir escrow/services/order_lifecycle.py.
-        ("delivered", "Livré (En attente confirmation acheteur)"),
-        ("received", "Reçu (Validation acheteur)"),
-        ("completed", "Terminé (Fonds libérés)"),
-        ("disputed", "En litige"),
-        ("refunded", "Remboursé"),
-    )
+    class Status(models.TextChoices):
+        PENDING = "pending", "En attente de paiement"
+        PAID_ESCROW = "paid_escrow", "Payé (Fonds bloqués)"
+        SHIPPED = "shipped", "Expédié"
+        # Le coursier a livré (code saisi), mais les fonds restent bloqués jusqu'à la
+        # confirmation de l'acheteur, l'échéance automatique ou la résolution d'un litige.
+        DELIVERED = "delivered", "Livré (En attente confirmation acheteur)"
+        COMPLETED = "completed", "Terminé (Fonds libérés)"
+        DISPUTED = "disputed", "En litige"
+        REFUND_PENDING = "refund_pending", "Remboursement en cours"
+        REFUNDED = "refunded", "Remboursé"
+        CANCELLED = "cancelled", "Annulé (jamais payé)"
+
+    # Statuts et transitions : écrits uniquement par `OrderLifecycleService`
+    # (escrow/services/order_lifecycle.py), jamais directement.
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     buyer = models.ForeignKey(
@@ -35,15 +38,20 @@ class Order(models.Model):
     # Traçabilité : si la commande vient d'une négociation acceptée (marketplace.Offer),
     # item_price est calculé sur offer.proposed_price plutôt que listing.price (voir
     # OrderCreateSerializer.create, escrow/serializers.py).
-    offer = models.ForeignKey(
+    # OneToOne : une offre acceptée ne sert qu'à une seule commande (SPEC-01, R-42).
+    offer = models.OneToOneField(
         "marketplace.Offer",
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
-        related_name="orders",
+        related_name="order",
     )
+    quantity = models.PositiveIntegerField("quantité", default=1)
+    # Vrai tant que cette commande retient des unités de l'annonce. Remis à faux quand elles
+    # retournent au stock : elles ne peuvent donc y retourner qu'une fois.
+    holds_stock = models.BooleanField("unités retenues", default=False, editable=False)
 
-    # Montants
+    # Montants. `item_price` est le prix de toutes les unités (voir `unit_price`).
     item_price = models.DecimalField(max_digits=12, decimal_places=2)
     shipping_fee = models.DecimalField(max_digits=12, decimal_places=2, default=1)
     service_fee = models.DecimalField(
@@ -52,8 +60,11 @@ class Order(models.Model):
     total_amount = models.DecimalField(max_digits=12, decimal_places=2)
 
     status = models.CharField(
-        max_length=20, choices=STATUS_CHOICES, default="pending", db_index=True
+        max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True
     )
+    # Échéance de la prochaine action automatique dans le statut courant (annulation,
+    # remboursement, libération des fonds…), recalculée à chaque transition. Vide : aucune.
+    deadline_at = models.DateTimeField("échéance", null=True, blank=True, db_index=True)
 
     # Point de livraison en coordonnées GPS (pas d'adresse texte comme source de vérité)
     destination_latitude = models.DecimalField(
@@ -69,6 +80,7 @@ class Order(models.Model):
 
     # Déduplication des rappels Celery (notifications/tasks.py) : ne relancer qu'une fois.
     payment_reminder_sent_at = models.DateTimeField(null=True, blank=True)
+    shipping_reminder_sent_at = models.DateTimeField(null=True, blank=True)
     reception_reminder_sent_at = models.DateTimeField(null=True, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
@@ -76,6 +88,81 @@ class Order(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        permissions = [
+            (
+                "arbitrate_order",
+                "Peut trancher un litige ou déclarer une livraison échouée",
+            )
+        ]
+        constraints = [
+            models.CheckConstraint(
+                check=models.Q(quantity__gte=1), name="order_quantity_positive"
+            )
+        ]
+
+    @property
+    def unit_price(self):
+        return self.item_price / self.quantity
+
+
+class Dispute(models.Model):
+    """
+    Litige ouvert par l'acheteur entre la livraison et la libération automatique des fonds.
+    Tranché par le staff, tout ou rien. Ouvert et résolu uniquement par
+    `OrderLifecycleService` (`open_dispute`, `resolve_dispute`).
+    """
+
+    class Reason(models.TextChoices):
+        NOT_RECEIVED = "not_received", "Article non reçu"
+        DAMAGED = "damaged", "Article abîmé"
+        NOT_AS_DESCRIBED = "not_as_described", "Non conforme à l'annonce"
+        INCOMPLETE = "incomplete", "Commande incomplète"
+        OTHER = "other", "Autre"
+
+    class Decision(models.TextChoices):
+        RELEASE = "release", "Payer le vendeur"
+        REFUND = "refund", "Rembourser l'acheteur"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    order = models.OneToOneField(
+        Order, on_delete=models.PROTECT, related_name="dispute", verbose_name="commande"
+    )
+    reason = models.CharField("motif", max_length=20, choices=Reason.choices)
+    description = models.TextField("description", max_length=2000)
+    # Vide tant que le litige est ouvert.
+    decision = models.CharField(
+        "décision", max_length=10, choices=Decision.choices, blank=True, db_index=True
+    )
+    resolution_note = models.TextField("justification", max_length=2000, blank=True)
+    resolved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="resolved_disputes",
+        null=True,
+        blank=True,
+        verbose_name="tranché par",
+    )
+    resolved_at = models.DateTimeField("tranché le", null=True, blank=True)
+    created_at = models.DateTimeField("ouvert le", auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name = "litige"
+
+    def __str__(self):
+        return f"Litige — commande {str(self.order_id)[:8].upper()}"
+
+
+class DisputeImage(models.Model):
+    """Photo jointe à un litige. Stockage privé, comme les CV : URL signée à durée courte,
+    visible seulement de l'acheteur, du vendeur et du staff."""
+
+    dispute = models.ForeignKey(
+        Dispute, on_delete=models.CASCADE, related_name="images"
+    )
+    image = models.FileField(
+        upload_to="disputes/%Y/%m/", storage=get_private_storage, max_length=255
+    )
 
 
 class Payout(models.Model):
@@ -93,7 +180,13 @@ class Payout(models.Model):
     donc un appel dont l'issue est inconnue : il n'est jamais relancé automatiquement.
     """
 
-    KINDS = (("seller", "Vendeur"), ("courier", "Livreur"))
+    # `refund` (SPEC-01) : même mécanisme, mais vers le numéro qui a payé la commande et non
+    # vers un compte de paiement.
+    KINDS = (
+        ("seller", "Vendeur"),
+        ("courier", "Livreur"),
+        ("refund", "Acheteur (remboursement)"),
+    )
     STATUS_REQUESTED = "requested"
     STATUS_SUBMITTED = "submitted"
     STATUS_SUCCEEDED = "succeeded"
@@ -137,8 +230,23 @@ class Payout(models.Model):
         blank=True,
         verbose_name="compte de paiement",
     )
+    # Remboursement uniquement : la collecte rendue à l'acheteur. OneToOne : un paiement ne
+    # peut être remboursé qu'une fois.
+    refunded_collect = models.OneToOneField(
+        "PaymentTransaction",
+        on_delete=models.PROTECT,
+        related_name="refund",
+        null=True,
+        blank=True,
+        verbose_name="paiement remboursé",
+    )
+    # Vrai pour le reversement qui dénoue la commande : vendeur payé OU acheteur remboursé,
+    # jamais les deux (`unique_settlement_per_order`). Faux pour le livreur, et pour un
+    # paiement tardif rendu alors que la commande n'en avait plus besoin.
+    settles_order = models.BooleanField("solde la commande", default=False)
     amount = models.DecimalField("montant", max_digits=12, decimal_places=2)
-    # `release:{order}` / `courier_payout:{delivery}` : une seule intention possible.
+    # `release:{order}`, `refund:{order}`, `refund_late:{collecte}`,
+    # `courier_payout:{delivery}` : une seule intention possible.
     idempotency_key = models.CharField("clé d'idempotence", max_length=255, unique=True)
     status = models.CharField(
         "statut",
@@ -178,7 +286,12 @@ class Payout(models.Model):
         constraints = [
             models.CheckConstraint(
                 check=models.Q(amount__gt=0), name="payout_amount_positive"
-            )
+            ),
+            models.UniqueConstraint(
+                fields=["order"],
+                condition=models.Q(settles_order=True),
+                name="unique_settlement_per_order",
+            ),
         ]
 
     def __str__(self):
@@ -196,6 +309,7 @@ class PaymentTransaction(models.Model):
         ("collect", "Collecte (paiement acheteur)"),
         ("withdraw", "Reversement (paiement vendeur)"),
         ("courier_payout", "Reversement (paiement livreur)"),
+        ("refund", "Remboursement (acheteur)"),
     )
     STATUS_CHOICES = (
         ("pending", "En attente"),

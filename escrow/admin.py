@@ -1,6 +1,8 @@
 from django import forms
 from django.contrib import admin
 from django.contrib import messages
+from django.http import HttpResponseRedirect
+from django.utils.html import format_html_join
 from unfold.decorators import display
 
 from back_sentaa.dashboard import format_money
@@ -8,14 +10,37 @@ from common.admin import SaveChangedFieldsOnlyMixin
 from common.admin import SentaaModelAdmin
 from common.admin import short_ref
 
+from .models import Dispute
 from .models import Order
 from .models import PaymentTransaction
 from .models import Payout
+from .services.order_lifecycle import OrderLifecycleError
+from .services.order_lifecycle import OrderLifecycleService
 from .services.payouts import attach_transfer
 from .services.payouts import can_attach_transfer
+from .services.payouts import can_record_manual_refund
 from .services.payouts import fetch_transfer_to_attach
 from .services.payouts import PayoutError
+from .services.payouts import record_manual_refund
 from .services.payouts import relaunch_payout
+
+
+class ServiceErrorMixin:
+    """`save_model` délègue à un service qui peut refuser : on affiche alors son erreur, sans
+    le message de succès de Django ni ligne dans l'historique des modifications."""
+
+    def refuse_change(self, request, error):
+        self.message_user(request, str(error), messages.ERROR)
+        request.change_refused = True
+
+    def log_change(self, request, obj, message):
+        if not getattr(request, "change_refused", False):
+            return super().log_change(request, obj, message)
+
+    def response_change(self, request, obj):
+        if getattr(request, "change_refused", False):
+            return HttpResponseRedirect(request.path)
+        return super().response_change(request, obj)
 
 
 @admin.register(Order)
@@ -24,8 +49,10 @@ class OrderAdmin(SentaaModelAdmin):
         "reference",
         "buyer",
         "listing",
+        "quantity",
         "total_display",
         "status_label",
+        "deadline_at",
         "created_at",
     )
     list_filter = ("status", "created_at")
@@ -58,14 +85,128 @@ class OrderAdmin(SentaaModelAdmin):
             "paid_escrow": "info",
             "shipped": "info",
             "delivered": "info",
-            "received": "info",
             "completed": "success",
             "disputed": "danger",
+            "refund_pending": "warning",
             "refunded": "danger",
+            "cancelled": "danger",
         },
     )
     def status_label(self, obj):
         return obj.status, obj.get_status_display()
+
+
+class DisputeForm(forms.ModelForm):
+    class Meta:
+        model = Dispute
+        fields = ("decision", "resolution_note")
+        help_texts = {
+            "decision": (
+                "Définitif : déclenche le virement au vendeur, ou le remboursement de "
+                "l'acheteur (hors frais de livraison, le coursier ayant été payé)."
+            ),
+            "resolution_note": "Visible de l'acheteur et du vendeur.",
+        }
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Absents du formulaire quand il est en lecture seule.
+        for field in self.fields.values():
+            field.required = True
+
+
+@admin.register(Dispute)
+class DisputeAdmin(ServiceErrorMixin, SentaaModelAdmin):
+    """Le staff lit le litige et le tranche, une seule fois, avec la permission
+    `arbitrate_order`. La décision passe par `OrderLifecycleService.resolve_dispute`."""
+
+    form = DisputeForm
+    list_display = ("order_ref", "reason", "decision_label", "created_at")
+    list_filter = (("decision", admin.EmptyFieldListFilter), "decision", "reason")
+    search_fields = ("order__id", "order__buyer__phone_number")
+    fields = (
+        "order",
+        "buyer",
+        "seller",
+        "amount",
+        "reason",
+        "description",
+        "photos",
+        "created_at",
+        "decision",
+        "resolution_note",
+        "resolved_by",
+        "resolved_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def has_view_permission(self, request, obj=None):
+        return request.user.has_perm("escrow.view_dispute")
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.has_perm("escrow.arbitrate_order") and (
+            obj is None or not obj.decision
+        )
+
+    def get_readonly_fields(self, request, obj=None):
+        editable = (
+            ("decision", "resolution_note")
+            if self.has_change_permission(request, obj)
+            else ()
+        )
+        return [name for name in self.fields if name not in editable]
+
+    def save_model(self, request, obj, form, change):
+        # Jamais de `obj.save()` : la décision, son auteur et le virement sont enregistrés
+        # ensemble par le service.
+        try:
+            OrderLifecycleService.resolve_dispute(
+                obj.order_id,
+                request.user,
+                decision=form.cleaned_data["decision"],
+                note=form.cleaned_data["resolution_note"],
+            )
+        except OrderLifecycleError as exc:
+            self.refuse_change(request, exc)
+
+    @display(description="Commande", ordering="order")
+    def order_ref(self, obj):
+        return short_ref(obj.order_id)
+
+    @display(description="Acheteur")
+    def buyer(self, obj):
+        return obj.order.buyer
+
+    @display(description="Vendeur")
+    def seller(self, obj):
+        return obj.order.listing.seller
+
+    @display(description="Montant payé")
+    def amount(self, obj):
+        return format_money(obj.order.total_amount)
+
+    @display(description="Photos")
+    def photos(self, obj):
+        links = [(item.image.url, n) for n, item in enumerate(obj.images.all(), 1)]
+        return (
+            format_html_join(
+                " · ", '<a href="{}" target="_blank" rel="noopener">Photo {}</a>', links
+            )
+            or "Aucune"
+        )
+
+    @display(
+        description="Décision",
+        ordering="decision",
+        label={"": "warning", "release": "success", "refund": "danger"},
+    )
+    def decision_label(self, obj):
+        return obj.decision, obj.get_decision_display() or "À trancher"
 
 
 @admin.register(PaymentTransaction)
@@ -142,10 +283,46 @@ class PayoutForm(forms.ModelForm):
             "que tu l'as contrôlée toi-même dans son tableau de bord."
         ),
     )
+    manual_reference = forms.CharField(
+        label="Remboursement fait à la main : référence",
+        required=False,
+        max_length=150,
+        help_text=(
+            "Seulement si l'acheteur a DÉJÀ été remboursé hors de l'application : clôt le "
+            "remboursement sans envoyer d'argent."
+        ),
+    )
+    manual_note = forms.CharField(
+        label="Remboursement fait à la main : justification",
+        required=False,
+        max_length=1000,
+        help_text="Comment, vers quel numéro, et pourquoi.",
+    )
+    manual_confirmed = forms.BooleanField(
+        label="Aucun virement abouti chez le fournisseur",
+        required=False,
+        help_text=(
+            "Pour un remboursement « à vérifier » : à cocher après contrôle dans le tableau "
+            "de bord du fournisseur."
+        ),
+    )
     transfer = None
 
     def clean(self):
         cleaned = super().clean()
+        manual = bool(cleaned.get("manual_reference"))
+        if manual != bool(cleaned.get("manual_note")):
+            raise forms.ValidationError(
+                "Un remboursement fait à la main demande une référence et une justification."
+            )
+        if manual:
+            # Le champ peut être prérempli par une tentative passée : seul un changement
+            # exprime l'intention de rattacher un transfert.
+            if "provider_reference" in self.changed_data:
+                raise forms.ValidationError(
+                    "Rattache un transfert OU déclare un remboursement manuel, pas les deux."
+                )
+            return cleaned
         reference = (cleaned.get("provider_reference") or "").strip()
         if reference:
             cleaned["provider_reference"] = reference
@@ -159,7 +336,7 @@ class PayoutForm(forms.ModelForm):
 
 
 @admin.register(Payout)
-class PayoutAdmin(SentaaModelAdmin):
+class PayoutAdmin(ServiceErrorMixin, SentaaModelAdmin):
     """Consultation, sauf deux interventions réservées à la permission `relaunch_payout` :
     relancer un reversement et rattacher un transfert dont la réponse a été perdue."""
 
@@ -203,6 +380,12 @@ class PayoutAdmin(SentaaModelAdmin):
         fields = self._model_fields()
         if self._can_attach(request, obj):
             fields.insert(fields.index("provider_reference") + 1, "attested")
+        if (
+            obj is not None
+            and can_record_manual_refund(obj)
+            and self.has_change_permission(request, obj)
+        ):
+            fields += ["manual_reference", "manual_note", "manual_confirmed"]
         return fields
 
     def has_add_permission(self, request):
@@ -222,17 +405,24 @@ class PayoutAdmin(SentaaModelAdmin):
 
     def save_model(self, request, obj, form, change):
         # Jamais de `obj.save()` : il réécrirait un état modifié entre-temps par une tâche.
-        if form.transfer is None:
-            return
         try:
-            attach_transfer(
-                obj.pk,
-                form.cleaned_data["provider_reference"],
-                form.transfer,
-                request.user,
-            )
+            if form.cleaned_data.get("manual_reference"):
+                record_manual_refund(
+                    obj.pk,
+                    request.user,
+                    reference=form.cleaned_data["manual_reference"],
+                    note=form.cleaned_data["manual_note"],
+                    confirmed_not_sent=form.cleaned_data["manual_confirmed"],
+                )
+            elif form.transfer is not None:
+                attach_transfer(
+                    obj.pk,
+                    form.cleaned_data["provider_reference"],
+                    form.transfer,
+                    request.user,
+                )
         except PayoutError as exc:
-            self.message_user(request, str(exc), messages.ERROR)
+            self.refuse_change(request, exc)
 
     def _relaunch(self, request, queryset, confirmed_not_sent):
         done = 0
