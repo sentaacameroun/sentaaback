@@ -21,9 +21,11 @@ class Delivery(models.Model):
     order = models.OneToOneField(
         "escrow.Order", on_delete=models.CASCADE, related_name="delivery"
     )
+    # PROTECT (SPEC-04, R-44) : supprimer un compte ne doit pas effacer qui a (ou avait) le
+    # colis. Pour fermer un compte coursier : le désactiver.
     courier = models.ForeignKey(
         User,
-        on_delete=models.SET_NULL,
+        on_delete=models.PROTECT,
         null=True,
         blank=True,
         limit_choices_to={"is_courier": True},
@@ -32,7 +34,7 @@ class Delivery(models.Model):
     # coursier à avoir échoué (il a peut-être encore le colis) et nombre d'échecs.
     previous_courier = models.ForeignKey(
         User,
-        on_delete=models.SET_NULL,
+        on_delete=models.PROTECT,
         null=True,
         blank=True,
         related_name="failed_deliveries",

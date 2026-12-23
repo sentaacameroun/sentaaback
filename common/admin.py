@@ -33,6 +33,25 @@ class SentaaModelAdmin(ModelAdmin):
     list_filter_sheet = True
 
 
+class SuperuserOnlyMixin:
+    """Écran réservé aux superutilisateurs, même si un staff en a reçu les permissions."""
+
+    def has_module_permission(self, request):
+        return request.user.is_superuser and super().has_module_permission(request)
+
+    def has_view_permission(self, request, obj=None):
+        return request.user.is_superuser and super().has_view_permission(request, obj)
+
+    def has_add_permission(self, request):
+        return request.user.is_superuser and super().has_add_permission(request)
+
+    def has_change_permission(self, request, obj=None):
+        return request.user.is_superuser and super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return request.user.is_superuser and super().has_delete_permission(request, obj)
+
+
 class SaveChangedFieldsOnlyMixin:
     """N'écrit que les champs modifiés dans le formulaire.
 

@@ -38,6 +38,13 @@ class IsApplicationRecruiter(permissions.BasePermission):
         )
 
 
+class IsApplicant(permissions.BasePermission):
+    """Retrait d'une candidature : le candidat seulement, jamais le recruteur."""
+
+    def has_object_permission(self, request, view, obj):
+        return obj.applicant_id == request.user.id
+
+
 class IsApplicantOrApplicationRecruiter(permissions.BasePermission):
     """Accès au CV d'une candidature : le candidat lui-même ou le recruteur de l'offre."""
 

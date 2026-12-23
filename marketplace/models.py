@@ -164,8 +164,16 @@ class Offer(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        unique_together = ("listing", "buyer")
         ordering = ["-updated_at"]
+        constraints = [
+            # Une seule négociation ouverte à la fois (SPEC-04, R-41). Après un refus ou un
+            # accord, l'acheteur peut en ouvrir une autre.
+            models.UniqueConstraint(
+                fields=["listing", "buyer"],
+                condition=models.Q(status__in=["pending", "countered"]),
+                name="unique_open_offer_per_buyer",
+            )
+        ]
 
     def __str__(self):
         return f"Offre {self.proposed_price} sur {self.listing.title} ({self.status})"
