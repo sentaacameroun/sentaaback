@@ -106,3 +106,52 @@ class User(AbstractBaseUser, PermissionsMixin):
         if self.first_name and self.last_name:
             return f"{self.first_name} {self.last_name} ({self.phone_number})"
         return str(self.phone_number)
+
+
+class PayoutAccount(models.Model):
+    """
+    Compte Mobile Money sur lequel un vendeur ou un livreur est payé (SPEC-02), distinct du
+    numéro de connexion. L'opérateur est déclaré par l'utilisateur (la portabilité rend le
+    préfixe peu fiable) et le numéro vérifié par un code envoyé dessus.
+
+    Numéro et opérateur ne changent jamais : un nouveau numéro est un nouveau compte, pour
+    que les reversements passés gardent leur destination réelle.
+    """
+
+    OPERATORS = (("mtn", "MTN MoMo"), ("orange", "Orange Money"))
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="payout_accounts",
+        verbose_name="utilisateur",
+    )
+    operator = models.CharField("opérateur", max_length=10, choices=OPERATORS)
+    msisdn = PhoneNumberField("numéro")
+    verified_at = models.DateTimeField("vérifié le", null=True, blank=True)
+    is_default = models.BooleanField("compte actif", default=False)
+    created_at = models.DateTimeField("créé le", auto_now_add=True)
+
+    class Meta:
+        verbose_name = "compte de paiement"
+        verbose_name_plural = "comptes de paiement"
+        ordering = ["-is_default", "-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "operator", "msisdn"],
+                name="unique_payout_account_per_user",
+            ),
+            models.UniqueConstraint(
+                fields=["user"],
+                condition=models.Q(is_default=True),
+                name="unique_default_payout_account",
+            ),
+            models.CheckConstraint(
+                check=models.Q(is_default=False) | models.Q(verified_at__isnull=False),
+                name="default_payout_account_is_verified",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.get_operator_display()} {self.msisdn}"

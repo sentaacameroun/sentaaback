@@ -173,11 +173,11 @@ CELERY_BEAT_SCHEDULE = {
         "task": "notifications.tasks.send_weekly_newsletter",
         "schedule": crontab(hour=7, minute=0, day_of_week=1),  # lundi matin, ~8h WAT
     },
-    # Réconciliation des reversements Mobile Money bloqués (BLOQUANT #12) : les transferts
-    # sont asynchrones et sans webhook de statut → cette tâche interroge /transfers/{ref}.
+    # Filet des reversements (SPEC-02) : les transferts sont asynchrones et sans webhook de
+    # statut. Chaque reversement porte sa propre échéance (`Payout.next_attempt_at`).
     "reconcile-pending-payouts": {
         "task": "escrow.tasks.reconcile_pending_payouts",
-        "schedule": crontab(minute="*/15"),  # tous les quarts d'heure
+        "schedule": crontab(minute="*/5"),
     },
     # Réconciliation des collectes (paiement acheteur) restées `pending` trop longtemps —
     # symétrique de reconcile-pending-payouts, côté entrée d'argent (voir escrow/models.py,
@@ -196,10 +196,9 @@ ESCROW_PENDING_REMINDER_HOURS = int(os.getenv("ESCROW_PENDING_REMINDER_HOURS", "
 RECEPTION_REMINDER_DAYS = int(os.getenv("RECEPTION_REMINDER_DAYS", "3"))
 APPLICATION_REMINDER_DAYS = int(os.getenv("APPLICATION_REMINDER_DAYS", "5"))
 
-# Réconciliation des reversements (escrow/tasks.py) : délai avant de considérer un transfert
-# `pending` comme bloqué, et nombre max de re-vérifications avant escalade manuelle (borne le
-# retry — pas de boucle infinie silencieuse).
-PAYOUT_RECONCILIATION_MINUTES = int(os.getenv("PAYOUT_RECONCILIATION_MINUTES", "30"))
+# Reversements (escrow/services/payouts.py) : délai sans confirmation du fournisseur avant
+# alerte, et nombre max d'envois automatiques avant l'échec définitif (relance manuelle).
+PAYOUT_STUCK_ALERT_MINUTES = int(os.getenv("PAYOUT_STUCK_ALERT_MINUTES", "120"))
 PAYOUT_RECONCILIATION_MAX_ATTEMPTS = int(
     os.getenv("PAYOUT_RECONCILIATION_MAX_ATTEMPTS", "5")
 )
@@ -252,6 +251,7 @@ REST_FRAMEWORK = {
         "user": "1000/day",
         "otp": "5/min",
         "delivery_confirmation": "5/min",
+        "payout_account_sms": "10/hour",
     },
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,

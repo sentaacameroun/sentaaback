@@ -4,6 +4,7 @@ from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 
 from common.images.fields import CloudinaryImageField
+from users.models import PayoutAccount
 
 User = get_user_model()
 
@@ -118,3 +119,34 @@ class OTPVerifySerializer(serializers.Serializer):
                 "Fournir phone_number OU email, pas les deux."
             )
         return data
+
+
+class PayoutAccountSerializer(serializers.ModelSerializer):
+    msisdn = PhoneNumberField()
+    is_verified = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PayoutAccount
+        fields = [
+            "id",
+            "operator",
+            "msisdn",
+            "is_verified",
+            "is_default",
+            "created_at",
+        ]
+        read_only_fields = ["id", "is_default", "created_at"]
+
+    def get_is_verified(self, obj) -> bool:
+        return obj.verified_at is not None
+
+    def validate_msisdn(self, value):
+        if value.country_code != 237:
+            raise serializers.ValidationError(
+                "Seuls les numéros camerounais (+237) peuvent recevoir un paiement."
+            )
+        return value
+
+
+class PayoutAccountVerifySerializer(serializers.Serializer):
+    otp_code = serializers.CharField(max_length=6, min_length=6)

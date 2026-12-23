@@ -17,6 +17,8 @@ interrogeable pour faire converger les transactions déjà ouvertes chez lui (r�
 
 from django.conf import settings
 
+from .base import ChannelUnavailableError
+from .base import DuplicateReferenceError
 from .base import FLOW_REDIRECT
 from .base import FLOW_USSD
 from .base import InvalidAmountError
@@ -72,19 +74,25 @@ def get_payment_client(provider_name=None):
     try:
         provider_cls = _PROVIDERS[name]
     except KeyError:
-        raise PaymentProviderError(
+        error = PaymentProviderError(
             f"PAYMENT_PROVIDER={name!r} inconnu (valeurs valides : "
             f"{', '.join(sorted(_PROVIDERS))})"
-        ) from None
+        )
+        error.not_executed = True
+        raise error from None
     if not provider_name and not is_provider_enabled(name):
-        raise PaymentProviderError(
+        error = PaymentProviderError(
             f"Le fournisseur {name!r} est désactivé (voir KPAY_ENABLED) ; aucune nouvelle "
             "opération ne peut être ouverte chez lui"
         )
+        error.not_executed = True
+        raise error
     return provider_cls()
 
 
 __all__ = [
+    "ChannelUnavailableError",
+    "DuplicateReferenceError",
     "InvalidAmountError",
     "PaymentProviderClient",
     "PaymentProviderError",

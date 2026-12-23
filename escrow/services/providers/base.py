@@ -34,6 +34,18 @@ class PaymentProviderError(Exception):
 
     provider_reference = None
 
+    #: `True` seulement si l'on est CERTAIN que le fournisseur n'a rien exécuté (refus 4xx,
+    #: erreur levée avant l'appel). Par défaut `False` : timeout, 5xx ou réponse illisible
+    #: laissent un doute, et un reversement ne doit alors jamais être renvoyé
+    #: automatiquement (risque de double virement, SPEC-02).
+    not_executed = False
+
+
+def is_definitive_refusal(status_code):
+    """Un 4xx signifie que la demande n'a pas été exécutée. Exceptions : 408 (délai dépassé
+    côté serveur) et 409 (référence déjà utilisée, donc une opération existe)."""
+    return 400 <= status_code < 500 and status_code not in (408, 409)
+
 
 class PaymentRejectedError(PaymentProviderError):
     """Le fournisseur refuse la demande à cause de ses données (HTTP 422) : numéro invalide
@@ -41,12 +53,30 @@ class PaymentRejectedError(PaymentProviderError):
     configuration : réessayer à l'identique ne sert à rien, l'utilisateur doit corriger sa
     saisie."""
 
+    not_executed = True
+
+    #: `True` si le refus porte sur le numéro ou l'opérateur du destinataire.
+    recipient_refused = False
+
+
+class DuplicateReferenceError(PaymentRejectedError):
+    """La référence envoyée a déjà servi : une opération EXISTE chez le fournisseur, dont
+    nous n'avons pas vu la réponse. À rattacher à la main, jamais à renvoyer."""
+
+    not_executed = False
+
+
+class ChannelUnavailableError(PaymentRejectedError):
+    """L'opérateur n'accepte pas cette opération pour le moment (maintenance)."""
+
 
 class InvalidAmountError(PaymentProviderError):
     """Montant non représentable en XAF (sous-unité non nulle). Sous-classe de
     `PaymentProviderError` pour que les appelants existants le traitent comme un échec
     d'appel (slot de collecte libéré, reversement en `failed`) plutôt qu'une erreur 500.
     """
+
+    not_executed = True
 
 
 def to_xaf_units(amount) -> int:
@@ -118,6 +148,10 @@ class ProviderResult:
       sa devise, renseignés par `verify_payment`. Comparés au montant attendu avant tout
       crédit (`escrow/services/collect.py`, SPEC-03 R-27). `None` si le fournisseur ne les a
       pas renvoyés.
+    - `merchant_reference` : NOTRE référence telle que relue chez le fournisseur, renseignée
+      par `verify_transfer`. Sert à contrôler un transfert rattaché à la main.
+    - `needs_review` : issue qu'un humain doit contrôler avant toute relance (NotchPay :
+      transfert `reversed`, l'argent est revenu après coup).
     """
 
     provider_reference: str | None
@@ -127,6 +161,8 @@ class ProviderResult:
     raw: dict = field(default_factory=dict)
     amount: Decimal | None = None
     currency: str | None = None
+    merchant_reference: str | None = None
+    needs_review: bool = False
 
 
 class PaymentProviderClient(ABC):
@@ -189,3 +225,9 @@ class PaymentProviderClient(ABC):
     @abstractmethod
     def verify_transfer(self, provider_reference) -> ProviderResult:
         """Statut à jour d'un reversement, via la référence FOURNISSEUR."""
+
+    def unavailable_payout_channels(self) -> set[str]:
+        """Opérateurs dont le fournisseur annonce les retraits fermés (`mtn`/`orange`). Vide
+        si l'information n'existe pas ou n'est pas lisible : le fournisseur tranchera.
+        """
+        return set()

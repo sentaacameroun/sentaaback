@@ -589,6 +589,64 @@ ici.
 
 - [ ] SPEC-01 — Cycle de vie de la commande et sorties d'escrow (P0, décisions produit requises)
 - [ ] SPEC-02 — Reversements fiables (P0)
+  - Décisions tranchées par le développeur (2026-12-22) :
+    - Décision 1 (compte de paiement) : numéro **distinct** du numéro de connexion, vérifié
+      par un code SMS envoyé dessus.
+    - Décision 2 (opérateur) : **déclaré** par l'utilisateur, pas déduit du préfixe.
+    - Décision 3 (sans compte) : **seul le reversement est bloqué**, fonds conservés, reprise
+      dès la vérification d'un compte.
+    - Décision 4 (relance) : **automatique et bornée**, seulement après un échec confirmé, avec
+      une nouvelle référence par essai (`release:{order}:attempt:{n}`) ; ensuite, manuelle.
+    - Décision 5 (alertes) : **Sentry** (logs `ERROR`).
+    - Opérateur fermé aux retraits (Orange en décembre 2026) : reversement **mis en attente**
+      et envoyé à la réouverture, pas `failed`.
+  - [ ] Implémentation (branche `feat/spec-02-payouts`, 2026-12-22).
+    - Modèle `Payout` créé dans la transaction de clôture ou de livraison ; exécution par
+      `escrow.tasks.execute_payout`, seul chemin vers `initialize_transfer` ; filet
+      `reconcile_pending_payouts` toutes les 5 min. Une `PaymentTransaction` par tentative,
+      une seule vivante par reversement (`unique_live_transaction_per_payout`).
+    - Issue inconnue (timeout, 5xx, 409, « reference already taken », crash) : reste
+      `submitted`, alerte, jamais renvoyée automatiquement. Un 422 sur les données (numéro
+      refusé) passe directement `failed` : renvoyer la même demande ne servirait à rien.
+    - Admin « Reversements » : relancer, déclarer « jamais envoyé » ou rattacher un transfert
+      (`trf.…`, contrôlé chez NotchPay). Permission dédiée `escrow.relaunch_payout`.
+    - API : `/api/me/payout-accounts/` (GET, POST), `{id}/verify/`, `{id}/request-otp/`,
+      `{id}/set-default/`. Codes isolés de ceux de la connexion.
+    - Migration `0014` : reprend l'historique sans rien rejouer. Les reversements échoués ou
+      sans trace arrivent en `failed` et `uncertain` : relance impossible sans attester un
+      contrôle chez NotchPay.
+    - Revue `escrow-reviewer`, 1re passe : **changements demandés**, corrigés : B1 et B2
+      (reversement historique renvoyé seul, ou relancé sans contrôle), B3 (`submitted` avec
+      référence sans issue, `reversed` ignoré), M1 à M3, m1, m3, m5.
+    - Revue `escrow-reviewer`, 2e passe : **APPROUVÉ** (2026-12-22), aucun point bloquant.
+      Réserves corrigées ensuite : N1 (clore un échec incertain qui a en fait été payé), N2
+      (NotchPay réinterrogé avant une relance attestée), N3 à N5, N7, N8. N6 : les lignes
+      `pending` d'un double reversement historique ne sont plus vérifiées, relever les
+      `WARNING` « Reprise : … » de la migration.
+    - Non traité : m2 (contrôle NotchPay fait dans la transaction de la page admin, sans
+      verrou de ligne) ; m4 (après un numéro refusé, le bénéficiaire est prévenu mais c'est le
+      staff qui relance).
+    - Push : « Paiement reçu » n'est envoyé qu'une fois le virement confirmé (avant : dès la
+      clôture) ; à la clôture, le vendeur reçoit « Vente confirmée ».
+    - Fichiers hors de la liste de la spec, nécessaires : `back_sentaa/dashboard.py` et
+      `admin_ui.py` (écran et compteur des reversements), `users/services/otpservice.py`,
+      `users/permissions.py`, `users/admin.py`, `.env.example`.
+    - `PAYOUT_RECONCILIATION_MINUTES` disparaît, remplacé par `PAYOUT_STUCK_ALERT_MINUTES`
+      (120).
+    - [ ] Avant le déploiement : `SMS_BACKEND=twilio` et clés Twilio (sinon aucun code n'est
+      reçu et aucun compte ne peut être vérifié) ; écran « compte de paiement » dans l'app.
+    - [ ] Pendant le déploiement : arrêter `celery_worker` et `celery_beat` avant la
+      migration (l'ancien code pourrait relancer un virement pendant la reprise), puis donner
+      `view_payout` (et `relaunch_payout` aux personnes habilitées) aux groupes staff.
+    - [ ] À vérifier en sandbox : format réel de `GET /channels` (la doc publique et le skill
+      divergent ; lecture tolérante) et présence de `merchant_reference` et `amount` dans
+      `GET /transfers/{trf}` (sans `amount`, aucun rattachement manuel n'est possible).
+  - Hors scope, relevé pendant l'implémentation :
+    - Webhooks `transfer.*` toujours ignorés (`escrow/views.py`) : ils permettraient de
+      rattacher seuls un transfert dont la réponse est perdue, et d'alerter sur
+      `transfer.reversed`.
+    - Le remboursement (`kind = refund`) n'est pas créé : à ajouter avec SPEC-01, sa
+      destination étant le moyen de paiement de l'acheteur et non un `PayoutAccount`.
 - [ ] SPEC-03 — Encaissement et webhooks (P0)
   - Décisions tranchées par le développeur (2026-12-04) :
     - Décision 1 (écart de montant, R-27) : montant **supérieur** ⇒ commande créditée,
