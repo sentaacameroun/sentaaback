@@ -1,3 +1,4 @@
+from django.db.models import Q
 from rest_framework import serializers
 
 from chat.models import Conversation
@@ -57,13 +58,29 @@ class ConversationSerializer(serializers.ModelSerializer):
         return other.first_name if other else None
 
 
+class ContactableListingField(serializers.PrimaryKeyRelatedField):
+    """Annonce en vente, ou déjà liée à l'utilisateur par une commande ou une conversation."""
+
+    def get_queryset(self):
+        user = self.context["request"].user
+        return Listing.objects.filter(
+            Q(status="active")
+            | Q(pk__in=Order.objects.filter(buyer=user).values("listing"))
+            | Q(pk__in=Conversation.objects.filter(participants=user).values("listing"))
+        )
+
+
+class OwnOrderField(serializers.PrimaryKeyRelatedField):
+    """Commande dont l'utilisateur est l'acheteur ou le vendeur (SPEC-04, R-35)."""
+
+    def get_queryset(self):
+        user = self.context["request"].user
+        return Order.objects.filter(Q(buyer=user) | Q(listing__seller=user))
+
+
 class ConversationCreateSerializer(serializers.Serializer):
-    listing = serializers.PrimaryKeyRelatedField(
-        queryset=Listing.objects.all(), required=False
-    )
-    order = serializers.PrimaryKeyRelatedField(
-        queryset=Order.objects.all(), required=False
-    )
+    listing = ContactableListingField(required=False)
+    order = OwnOrderField(required=False)
 
     def validate(self, data):
         if not data.get("listing") and not data.get("order"):

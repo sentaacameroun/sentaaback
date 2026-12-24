@@ -3,12 +3,18 @@ import os
 from django.conf import settings
 from django.core import signing
 from django.core.exceptions import SuspiciousFileOperation
+from django.db import IntegrityError
 from django.db import transaction
+from django.db.models import Q
 from django.http import FileResponse
 from django.http import Http404
 from django_filters.rest_framework import DjangoFilterBackend
+from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import OpenApiParameter
 from rest_framework import filters
+from rest_framework import mixins
 from rest_framework import permissions
+from rest_framework import serializers
 from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -16,10 +22,12 @@ from rest_framework.response import Response
 from jobs.models import JobApplication
 from jobs.models import JobOffer
 from jobs.models import JobOfferFavorite
+from jobs.permissions import IsApplicant
 from jobs.permissions import IsApplicantOrApplicationRecruiter
 from jobs.permissions import IsApplicationRecruiter
 from jobs.permissions import IsOwnerRecruiter
 from jobs.permissions import IsVerifiedRecruiter
+from jobs.serializers import ALREADY_APPLIED
 from jobs.serializers import JobApplicationSerializer
 from jobs.serializers import JobOfferSerializer
 from jobs.storage import get_private_storage
@@ -34,26 +42,56 @@ class JobOfferViewSet(viewsets.ModelViewSet):
     search_fields = ["title", "company_name", "description"]
 
     def get_queryset(self):
-        # Un recruteur consultant ses PROPRES offres (Espace Entreprise > Mes offres,
-        # `?recruiter=<son_id>`) doit voir aussi celles qu'il a désactivées, pas seulement
-        # les actives visibles du grand public.
+        # Le public ne voit que les offres actives. Leur auteur retrouve aussi celles qu'il
+        # a désactivées : une par une, ou en liste (Espace Entreprise > Mes offres,
+        # `?recruiter=<son_id>`).
+        visible = Q(is_active=True)
         user = self.request.user
-        recruiter_param = self.request.query_params.get("recruiter")
-        if user.is_authenticated and recruiter_param == str(user.id):
-            return JobOffer.objects.all()
-        return JobOffer.objects.filter(is_active=True)
+        own_list = self.request.query_params.get("recruiter") == str(user.pk)
+        if user.is_authenticated and (self.action != "list" or own_list):
+            visible |= Q(recruiter=user)
+        return JobOffer.objects.filter(visible)
 
     def get_permissions(self):
         if self.action in ("toggle_favorite", "favorites"):
             return [permissions.IsAuthenticated()]
         if self.action == "create":
             return [IsVerifiedRecruiter()]
-        if self.action in ("update", "partial_update", "destroy"):
+        if self.action == "activate":
+            # Réactiver, c'est publier : mêmes conditions que la création.
+            return [IsVerifiedRecruiter(), IsOwnerRecruiter()]
+        if self.action in ("update", "partial_update", "destroy", "deactivate"):
             return [IsOwnerRecruiter()]
         return [permissions.AllowAny()]
 
+    def _own_company(self):
+        """Rattachement imposé à chaque écriture (SPEC-04, R-32)."""
+        company = getattr(self.request.user, "company_profile", None)
+        if company is None:
+            return {"company": None}
+        return {"company": company, "company_name": company.name}
+
     def perform_create(self, serializer):
-        serializer.save(recruiter=self.request.user)
+        serializer.save(recruiter=self.request.user, **self._own_company())
+
+    def perform_update(self, serializer):
+        serializer.save(**self._own_company())
+
+    def _set_active(self, is_active):
+        job = self.get_object()
+        job.is_active = is_active
+        job.save(update_fields=["is_active"])
+        return Response(self.get_serializer(job).data)
+
+    @extend_schema(summary="Remettre une offre en ligne", request=None)
+    @action(detail=True, methods=["post"])
+    def activate(self, request, pk=None):
+        return self._set_active(True)
+
+    @extend_schema(summary="Retirer une offre sans la supprimer", request=None)
+    @action(detail=True, methods=["post"])
+    def deactivate(self, request, pk=None):
+        return self._set_active(False)
 
     @action(detail=True, methods=["post"])
     def toggle_favorite(self, request, pk=None):
@@ -78,7 +116,15 @@ class JobOfferViewSet(viewsets.ModelViewSet):
         return Response(serializer.data)
 
 
-class JobApplicationViewSet(viewsets.ModelViewSet):
+class JobApplicationViewSet(
+    mixins.CreateModelMixin,
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.DestroyModelMixin,
+    viewsets.GenericViewSet,
+):
+    # Pas de modification (SPEC-04, R-30 et R-31) : une candidature envoyée ne change plus,
+    # ni de contenu ni d'offre. Pour corriger, le candidat la retire et postule à nouveau.
     serializer_class = JobApplicationSerializer
     permission_classes = [permissions.IsAuthenticated]
 
@@ -87,21 +133,49 @@ class JobApplicationViewSet(viewsets.ModelViewSet):
         # un tiers authentifié reçoit 403, pas 404 (critère de SPEC-06).
         if self.action == "cv":
             return JobApplication.objects.select_related("job")
-        # Un talent voit ses candidatures, un recruteur voit les candidatures à SES offres
         user = self.request.user
-        if user.is_recruiter:
-            return JobApplication.objects.filter(job__recruiter=user)
-        return JobApplication.objects.filter(applicant=user)
+        received, sent = Q(job__recruiter=user), Q(applicant=user)
+        applications = JobApplication.objects.select_related("job", "applicant")
+        if self.action != "list":
+            return applications.filter(received | sent)
+        # Un recruteur peut aussi postuler (R-34). Sans `role`, chacun garde sa liste
+        # habituelle : candidatures reçues pour un recruteur, envoyées pour les autres.
+        default = "recruiter" if user.is_recruiter else "applicant"
+        role = self.request.query_params.get("role", default)
+        if role not in ("recruiter", "applicant"):
+            raise serializers.ValidationError(
+                {"role": ["Valeurs possibles : recruiter, applicant."]}
+            )
+        return applications.filter(received if role == "recruiter" else sent)
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                "role",
+                enum=["recruiter", "applicant"],
+                description="`recruiter` : candidatures reçues. `applicant` : envoyées.",
+            )
+        ]
+    )
+    def list(self, request, *args, **kwargs):
+        return super().list(request, *args, **kwargs)
 
     def get_permissions(self):
         if self.action in ("accept", "reject", "mark_reviewed"):
             return [permissions.IsAuthenticated(), IsApplicationRecruiter()]
         if self.action == "cv":
             return [permissions.IsAuthenticated(), IsApplicantOrApplicationRecruiter()]
+        if self.action == "destroy":
+            return [permissions.IsAuthenticated(), IsApplicant()]
         return super().get_permissions()
 
     def perform_create(self, serializer):
-        application = serializer.save(applicant=self.request.user)
+        try:
+            with transaction.atomic():
+                application = serializer.save(applicant=self.request.user)
+        except IntegrityError:
+            # Double envoi simultané : les deux requêtes ont passé `validate_job`.
+            raise serializers.ValidationError({"job": [ALREADY_APPLIED]}) from None
         transaction.on_commit(
             lambda: send_push_notification_task.delay(
                 user_id=application.job.recruiter_id,

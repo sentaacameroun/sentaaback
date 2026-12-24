@@ -17,6 +17,7 @@ from unfold.decorators import display
 from unfold.forms import AdminPasswordChangeForm
 
 from common.admin import SentaaModelAdmin
+from common.admin import SuperuserOnlyMixin
 from common.images.admin import image_preview_html
 from users.forms import SentaaUserChangeForm
 from users.forms import SentaaUserCreationForm
@@ -109,7 +110,11 @@ class CustomUserAdmin(UserAdmin, SentaaModelAdmin):
         readonly = super().get_readonly_fields(request, obj)
         if request.user.is_superuser:
             return readonly
-        return (*readonly, "is_staff", "is_superuser")
+        readonly = (*readonly, "is_staff", "is_superuser")
+        if obj is not None and obj.pk == request.user.pk:
+            # Un staff n'approuve pas sa propre candidature de coursier (SPEC-04, R-44).
+            readonly += ("is_courier", "courier_application_status")
+        return readonly
 
     def has_change_permission(self, request, obj=None):
         # Un staff peut toujours modifier sa propre fiche (hors droits d'accès).
@@ -195,20 +200,33 @@ class PayoutAccountAdmin(SentaaModelAdmin):
 
 # --- Admins fournis par Django et des paquets tiers -------------------------------------
 # Ré-enregistrés avec la base Unfold, en conservant leur comportement et leurs permissions.
-def _restyle(model, original_admin):
+def _restyle(model, *bases):
     admin.site.unregister(model)
-    admin.site.register(
-        model,
-        type(original_admin.__name__, (original_admin, SentaaModelAdmin), {}),
-    )
+    admin.site.register(model, type(bases[-1].__name__, (*bases, SentaaModelAdmin), {}))
 
 
-for _model, _admin in (
-    (Group, GroupAdmin),
+class HiddenTokenMixin:
+    """Le jeton de rafraîchissement ouvre la session de son titulaire : jamais affiché."""
+
+    exclude = ("token",)
+
+    def get_readonly_fields(self, request, obj=None):
+        fields = super().get_readonly_fields(request, obj)
+        return [name for name in fields if name != "token"]
+
+
+for _model, *_bases in (
+    # Modifier un groupe permet de s'accorder n'importe quelle permission.
+    (Group, SuperuserOnlyMixin, GroupAdmin),
     (AccessAttempt, AccessAttemptAdmin),
     (AccessLog, AccessLogAdmin),
     (AccessFailureLog, AccessFailureLogAdmin),
-    (OutstandingToken, OutstandingTokenAdmin),
-    (BlacklistedToken, BlacklistedTokenAdmin),
+    (
+        OutstandingToken,
+        SuperuserOnlyMixin,
+        HiddenTokenMixin,
+        OutstandingTokenAdmin,
+    ),
+    (BlacklistedToken, SuperuserOnlyMixin, BlacklistedTokenAdmin),
 ):
-    _restyle(_model, _admin)
+    _restyle(_model, *_bases)

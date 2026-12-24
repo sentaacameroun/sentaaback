@@ -10,6 +10,7 @@ MAX_CV_BYTES = 5 * 1024 * 1024
 # posé sur le modèle ne regarde que l'extension du nom ; on vérifie ici le contenu réel
 # pour qu'un `.pdf` renommé (exécutable, script...) soit rejeté.
 _PDF_MAGIC = b"%PDF-"
+ALREADY_APPLIED = "Vous avez déjà postulé à cette offre."
 
 
 class JobOfferSerializer(serializers.ModelSerializer):
@@ -19,8 +20,26 @@ class JobOfferSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = JobOffer
-        fields = "__all__"
-        read_only_fields = ["recruiter", "is_active"]
+        fields = [
+            "id",
+            "recruiter",
+            "recruiter_name",
+            "company",
+            "company_name",
+            "company_verified",
+            "title",
+            "description",
+            "location",
+            "is_remote",
+            "salary_range",
+            "is_active",
+            "is_favorited",
+            "created_at",
+        ]
+        # L'entreprise vient du profil du recruteur (SPEC-04, R-32), jamais de la requête :
+        # elle donne son nom et son badge vérifié à l'offre. `is_active` change par les
+        # actions `activate` / `deactivate`.
+        read_only_fields = ["recruiter", "company", "company_name", "is_active"]
 
     def get_is_favorited(self, obj):
         request = self.context.get("request")
@@ -106,4 +125,11 @@ class JobApplicationSerializer(serializers.ModelSerializer):
     def validate_job(self, value):
         if not value.is_active:
             raise serializers.ValidationError("Cette offre n'est plus active.")
+        user = self.context["request"].user
+        if value.recruiter_id == user.id:
+            raise serializers.ValidationError(
+                "Vous ne pouvez pas postuler à votre propre offre."
+            )
+        if value.applications.filter(applicant=user).exists():
+            raise serializers.ValidationError(ALREADY_APPLIED)
         return value

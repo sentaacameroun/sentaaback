@@ -129,7 +129,12 @@ class OrderCreateSerializer(serializers.ModelSerializer):
             "destination_longitude",
             "destination_label",
         ]
-        extra_kwargs = {"quantity": {"min_value": 1}}
+        extra_kwargs = {
+            "quantity": {"min_value": 1},
+            # Coordonnées réelles : les frais de livraison en sont déduits.
+            "destination_latitude": {"min_value": -90, "max_value": 90},
+            "destination_longitude": {"min_value": -180, "max_value": 180},
+        }
 
     def to_representation(self, instance):
         return OrderSerializer(instance, context=self.context).data

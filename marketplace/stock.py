@@ -5,6 +5,8 @@ ligne de l'annonce. Ordre des verrous dans tout le projet : commande, puis livra
 annonce.
 """
 
+from django.db.models import ProtectedError
+
 from marketplace.models import Listing
 
 
@@ -52,6 +54,26 @@ def return_units(listing_id, quantity):
     listing.quantity += quantity
     listing.save(update_fields=["quantity", "updated_at"])
     refresh_status(listing)
+
+
+def archive(listing_id):
+    """Retire l'annonce de la vente. Ses commandes en cours continuent normalement."""
+    listing = lock_listing(listing_id)
+    if listing.status != "archived":
+        listing.status = "archived"
+        listing.save(update_fields=["status", "updated_at"])
+    return listing
+
+
+def delete_or_archive(listing_id):
+    """Supprime l'annonce, ou l'archive si une commande y fait référence : l'historique
+    financier doit toujours pouvoir retrouver ce qui a été vendu (SPEC-04, R-39)."""
+    # Verrou complet : ni commande ni offre ne peut s'ajouter pendant la suppression.
+    listing = Listing.objects.select_for_update().get(pk=listing_id)
+    try:
+        listing.delete()
+    except ProtectedError:
+        archive(listing_id)
 
 
 def refresh_status(listing):

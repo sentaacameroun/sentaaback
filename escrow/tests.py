@@ -982,6 +982,45 @@ class EscrowTests(APITestCase):
             OrderLifecycleService.mark_delivered(pending.id, actor=self.seller)
 
 
+class OrderDestinationTests(APITestCase):
+    """SPEC-04 lot 2 : les frais de livraison se calculent sur des coordonnées réelles."""
+
+    def test_out_of_range_destination_is_rejected(self):
+        seller, buyer = (
+            User.objects.create_user(
+                phone_number=f"+23769500000{i}", first_name="A", last_name="T"
+            )
+            for i in range(2)
+        )
+        listing = Listing.objects.create(
+            seller=seller,
+            title="Objet",
+            description="d",
+            price=1000,
+            category=Category.objects.create(name="Test", slug="test"),
+        )
+        self.client.force_authenticate(buyer)
+
+        for field, value in (
+            ("destination_latitude", "90.000001"),
+            ("destination_latitude", "-91"),
+            ("destination_longitude", "180.5"),
+            ("destination_longitude", "-181"),
+        ):
+            point = {
+                "destination_latitude": "4.05",
+                "destination_longitude": "9.70",
+                field: value,
+            }
+            with self.subTest(field=field, value=value):
+                response = self.client.post(
+                    "/api/orders/", {"listing": listing.id, **point}
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(set(response.data), {field})
+        self.assertFalse(Order.objects.exists())
+
+
 @override_settings(
     PAYMENT_PROVIDER="notchpay", NOTCHPAY_WEBHOOK_HASH=NOTCHPAY_TEST_SECRET
 )

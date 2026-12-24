@@ -3,6 +3,7 @@ import logging
 import cloudinary.uploader
 from cloudinary.exceptions import Error as CloudinaryError
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError
 from django.db import models
 from django.db import transaction
 from django_filters.rest_framework import DjangoFilterBackend
@@ -14,9 +15,11 @@ from rest_framework import permissions
 from rest_framework import serializers
 from rest_framework import viewsets
 from rest_framework.decorators import action
+from rest_framework.generics import get_object_or_404
 from rest_framework.response import Response
 
 from common.images.validators import ImageFileValidator
+from marketplace import stock as listing_stock
 from marketplace.models import Category
 from marketplace.models import Listing
 from marketplace.models import ListingFavorite
@@ -25,11 +28,9 @@ from marketplace.models import Offer
 from marketplace.permissions import IsOwnerSeller
 from marketplace.serializers import CategorySerializer
 from marketplace.serializers import ListingSerializer
-from marketplace.serializers import OfferRespondSerializer
+from marketplace.serializers import OfferCounterSerializer
 from marketplace.serializers import OfferSerializer
 from marketplace.serializers import StockChangeSerializer
-from marketplace.stock import adjust_units
-from marketplace.stock import OutOfStock
 from notifications.tasks import send_push_notification_task
 
 logger = logging.getLogger(__name__)
@@ -72,28 +73,27 @@ class ListingViewSet(viewsets.ModelViewSet):
         filters.SearchFilter,
         filters.OrderingFilter,
     ]
-    filterset_fields = ["category", "city", "is_promoted", "seller"]
+    filterset_fields = ["category", "city", "is_promoted", "seller", "status"]
     search_fields = ["title", "description"]
     ordering_fields = ["price", "created_at"]
 
     def get_queryset(self):
+        # Le public ne voit que les annonces en vente. Leur vendeur retrouve toutes les
+        # siennes, une par une ou en liste (`?seller=<son id>`).
         queryset = super().get_queryset()
         user_id = self.request.user.pk
-        own_list = self.action == "list" and (
-            self.request.query_params.get("seller") == str(user_id)
-        )
-        if own_list or self.action in (
-            "retrieve",
-            "update",
-            "partial_update",
-            "stock",
-        ):
-            # Un vendeur retrouve ses annonces épuisées (`?seller=<son id>`), pour les
-            # réapprovisionner. Personne d'autre ne les voit.
-            return queryset | self._listings.filter(
-                status__in=["reserved", "sold"], seller_id=user_id
-            )
-        return queryset
+        params = self.request.query_params
+        own = self._listings.filter(seller_id=user_id)
+        if self.action == "list":
+            if params.get("seller") != str(user_id):
+                return queryset
+            if not params.get("status"):
+                # Archivées sur demande seulement (`&status=archived`) : c'est aussi là que
+                # finit une annonce supprimée qui avait des commandes.
+                own = own.exclude(status="archived")
+        elif self.action in ("toggle_favorite", "favorites"):
+            return queryset
+        return queryset | own
 
     def perform_create(self, serializer):
         # Atomique : si l'upload des images échoue après coup (validation ou panne
@@ -115,6 +115,17 @@ class ListingViewSet(viewsets.ModelViewSet):
             # réseau lent bloquerait les paiements et commandes de cette annonce.
             self._attach_uploaded_images(serializer.instance)
             serializer.save()
+
+    @extend_schema(
+        summary="Supprimer une annonce",
+        description="Une annonce qui a des commandes est archivée, pas supprimée.",
+    )
+    def destroy(self, request, *args, **kwargs):
+        return super().destroy(request, *args, **kwargs)
+
+    def perform_destroy(self, instance):
+        with transaction.atomic():
+            listing_stock.delete_or_archive(instance.pk)
 
     def _attach_uploaded_images(self, listing):
         # `images` est en lecture seule sur ListingSerializer (relation inverse imbriquée) :
@@ -187,7 +198,7 @@ class ListingViewSet(viewsets.ModelViewSet):
         # Seul le vendeur propriétaire peut modifier/supprimer son annonce : le défaut
         # global `IsAuthenticated` ne comparait jamais `obj.seller` à l'utilisateur (IDOR).
         # La visibilité en lecture (list/retrieve) et la création restent au défaut global.
-        if self.action in ("update", "partial_update", "destroy", "stock"):
+        if self.action in ("update", "partial_update", "destroy", "stock", "archive"):
             return [permissions.IsAuthenticated(), IsOwnerSeller()]
         return super().get_permissions()
 
@@ -200,14 +211,24 @@ class ListingViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         try:
             with transaction.atomic():
-                adjust_units(listing.pk, serializer.validated_data["change"])
-        except OutOfStock as exc:
+                listing_stock.adjust_units(
+                    listing.pk, serializer.validated_data["change"]
+                )
+        except listing_stock.OutOfStock as exc:
             return Response(
                 {
                     "error": f"Il ne reste que {exc.available} exemplaire(s) disponible(s)."
                 },
                 status=400,
             )
+        return Response(self.get_serializer(self.get_object()).data)
+
+    @extend_schema(summary="Retirer une annonce de la vente", request=None)
+    @action(detail=True, methods=["post"])
+    def archive(self, request, pk=None):
+        listing = self.get_object()
+        with transaction.atomic():
+            listing_stock.archive(listing.pk)
         return Response(self.get_serializer(self.get_object()).data)
 
     @action(detail=True, methods=["post"])
@@ -265,9 +286,18 @@ class OfferViewSet(
         ).select_related("listing", "buyer", "last_offered_by")
 
     def perform_create(self, serializer):
-        offer = serializer.save(
-            buyer=self.request.user, last_offered_by=self.request.user, status="pending"
-        )
+        try:
+            with transaction.atomic():
+                offer = serializer.save(
+                    buyer=self.request.user,
+                    last_offered_by=self.request.user,
+                    status="pending",
+                )
+        except IntegrityError:
+            # `unique_open_offer_per_buyer` : seule la base voit deux envois simultanés.
+            raise serializers.ValidationError(
+                "Vous avez déjà une négociation en cours sur cette annonce."
+            ) from None
         transaction.on_commit(
             lambda: send_push_notification_task.delay(
                 user_id=offer.listing.seller_id,
@@ -277,8 +307,12 @@ class OfferViewSet(
             )
         )
 
-    def _respond(self, request, pk, new_status, require_price=False):
-        offer = self.get_object()
+    @transaction.atomic
+    def _respond(self, request, pk, new_status, new_price=None):
+        # Verrou (SPEC-04, R-43) : de deux réponses simultanées, la seconde voit la première.
+        offer = get_object_or_404(
+            self.get_queryset().select_for_update(of=("self",), no_key=True), pk=pk
+        )
         user = request.user
 
         if offer.status in ("accepted", "rejected"):
@@ -294,11 +328,8 @@ class OfferViewSet(
         if user != offer.buyer and user != offer.listing.seller:
             return Response({"error": "Action interdite"}, status=403)
 
-        serializer = OfferRespondSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-
-        if require_price:
-            offer.proposed_price = serializer.validated_data["proposed_price"]
+        if new_price is not None:
+            offer.proposed_price = new_price
             offer.last_offered_by = user
 
         if new_status == "accepted":
@@ -331,6 +362,14 @@ class OfferViewSet(
     def reject(self, request, pk=None):
         return self._respond(request, pk, new_status="rejected")
 
+    @extend_schema(request=OfferCounterSerializer, responses=OfferSerializer)
     @action(detail=True, methods=["post"])
     def counter(self, request, pk=None):
-        return self._respond(request, pk, new_status="countered", require_price=True)
+        serializer = OfferCounterSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return self._respond(
+            request,
+            pk,
+            new_status="countered",
+            new_price=serializer.validated_data["proposed_price"],
+        )

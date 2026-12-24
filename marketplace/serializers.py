@@ -8,6 +8,18 @@ from marketplace.models import ListingImage
 from marketplace.models import Offer
 
 
+def validate_price(value):
+    """Prix d'une annonce ou d'une offre : le XAF n'a pas de sous-unité, et une commande à
+    1000,50 serait refusée (SPEC-03, R-28)."""
+    if value <= 0:
+        raise serializers.ValidationError("Le prix doit être supérieur à zéro.")
+    if value != value.to_integral_value():
+        raise serializers.ValidationError(
+            "Le prix doit être un montant entier en FCFA."
+        )
+    return value
+
+
 class CategorySerializer(serializers.ModelSerializer):
     # Champ modèle `CloudinaryField` (voir marketplace/models.py) : `ModelSerializer` ne sait
     # pas le mapper automatiquement, d'où la déclaration explicite. Lecture seule : l'icône
@@ -81,8 +93,12 @@ class ListingSerializer(serializers.ModelSerializer):
         return instance
 
     def validate_price(self, value):
-        if value <= 0:
-            raise serializers.ValidationError("Le prix doit être supérieur à zéro.")
+        return validate_price(value)
+
+    def validate_company(self, value):
+        # L'entreprise donne son nom et son badge vérifié à l'annonce (même faille que R-32).
+        if value is not None and value.owner_id != self.context["request"].user.id:
+            raise serializers.ValidationError("Cette entreprise n'est pas la vôtre.")
         return value
 
     def get_is_favorited(self, obj):
@@ -145,6 +161,9 @@ class OfferSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("Cette annonce n'est plus disponible.")
         return value
 
+    def validate_proposed_price(self, value):
+        return validate_price(value)
+
     def validate(self, data):
         buyer = self.context["request"].user
         listing = data.get("listing") or (
@@ -161,7 +180,7 @@ class OfferSerializer(serializers.ModelSerializer):
         return data
 
 
-class OfferRespondSerializer(serializers.Serializer):
+class OfferCounterSerializer(serializers.Serializer):
     proposed_price = serializers.DecimalField(
-        max_digits=12, decimal_places=2, required=False
+        max_digits=12, decimal_places=2, validators=[validate_price]
     )

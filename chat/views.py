@@ -31,7 +31,9 @@ class ConversationViewSet(
         return [permissions.IsAuthenticated()]
 
     def create(self, request, *args, **kwargs):
-        serializer = ConversationCreateSerializer(data=request.data)
+        serializer = ConversationCreateSerializer(
+            data=request.data, context=self.get_serializer_context()
+        )
         serializer.is_valid(raise_exception=True)
         buyer = request.user
 

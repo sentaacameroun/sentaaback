@@ -469,13 +469,14 @@ Constats faits pendant la refonte (antérieurs à celle-ci) :
       shell). Un transfert marqué `failed` par le fournisseur n'est jamais relancé.
 
 ### Ouvert — durcissement
-- [ ] `Listing.seller` modifiable dans l'admin, et téléphone / mot de passe d'un membre
-      modifiables avec `change_user` : les deux changent la destination d'un reversement.
-- [ ] `auth.change_group` permet de s'accorder des permissions ; la fiche d'un jeton affiche
+- [x] `Listing.seller` modifiable dans l'admin (SPEC-04 lot 2).
+- [ ] Téléphone / mot de passe d'un membre modifiables avec `change_user` : permet de se
+      connecter à sa place, puis d'ajouter un compte de paiement (à traiter avec SPEC-05).
+- [x] `auth.change_group` permet de s'accorder des permissions ; la fiche d'un jeton affiche
       le refresh token en clair. Réserver Groupes et Jetons au superutilisateur.
-- [ ] Un staff avec `change_user` peut encore cocher `is_courier` sur sa propre fiche
+- [x] Un staff avec `change_user` peut encore cocher `is_courier` sur sa propre fiche
       (faible : ce droit permet déjà d'approuver des coursiers).
-- [ ] Supprimer un compte coursier met `Delivery.courier` à NULL, même en cours de livraison.
+- [x] Supprimer un compte coursier met `Delivery.courier` à NULL, même en cours de livraison.
 - [ ] API `assign` sans garde de statut et `update-status` écrivant `Order.status` sans
       verrou : une commande terminée peut revenir en arrière.
 - [ ] `release_escrow_funds` vérifie puis appelle le fournisseur : deux relances
@@ -881,7 +882,12 @@ ici.
   - Décision 1 (destination de livraison, R-05) : **jamais modifiable après création** —
     annuler et recréer la commande (recommandation par défaut de la spec, retenue faute
     d'arbitrage contraire). Pas d'action `update_destination`.
-  - Décisions 2, 3, 4 (lot 2) : à trancher.
+  - Décisions tranchées par le développeur (2026-12-23), pour le lot 2 :
+    - Décision 2 (négociation, R-41) : nouvelle offre **autorisée** après un refus, une seule
+      négociation **ouverte** à la fois par acheteur et par annonce.
+    - Décision 3 (offre d'emploi, R-33) : endpoints dédiés **`activate` / `deactivate`**.
+    - Décision 4 (double rôle, R-34) : un recruteur **peut aussi postuler** ; filtre `?role=`
+      pour séparer candidatures reçues et envoyées.
   - [x] Lot 1 — R-03, R-04, R-05 (branche `fix/spec-04-lot1-order-update`) :
     `UpdateModelMixin` retiré de `OrderViewSet` (`PATCH`/`PUT` ⇒ 405) ; `OrderSerializer`
     entièrement en lecture seule ; création via `OrderCreateSerializer` (entrée limitée à
@@ -897,7 +903,55 @@ ici.
     `destination_latitude`/`destination_longitude` ne sont pas bornées (-90/90,
     -180/180) à la création de commande (`escrow/serializers.py`). À rattacher à SPEC-01
     ou au lot 2.
-  - [ ] Lot 2 — jobs, chat, marketplace, admin, garde-fou transverse.
+  - [x] Lot 2 — jobs, chat, marketplace, admin, garde-fou transverse (branche
+    `feat/spec-04-lot2-permissions`).
+    - [x] Code (2026-12-23). `DEBUG=False pytest` : 562 passed, dont 56 nouveaux (40 des
+      nouveaux tests échouaient avant correctif) ; `ruff` et `black` propres. Exécuté sous
+      Windows avec un faux Redis et un canal WebSocket en mémoire : la CI reste la référence
+      pour le vrai Redis. Migrations jouées depuis zéro, puis en retour arrière.
+      - Candidatures (R-30, R-31) : plus de `PUT`/`PATCH` (405) ; `DELETE` réservé au candidat
+        (`IsApplicant`, 403 pour le recruteur). Postuler deux fois, ou à sa propre offre : 400.
+      - Offres d'emploi (R-32, R-33) : `company` et `company_name` imposés par le profil du
+        recruteur à chaque écriture. `activate` exige une entreprise vérifiée, comme la
+        création ; `deactivate` non. L'auteur garde l'accès à ses offres désactivées.
+      - Chat (R-35, R-36) : `order` limité aux commandes de l'utilisateur ; `listing` aux
+        annonces en vente, ou déjà liées à lui par une commande ou une conversation.
+        Création sous verrou de l'annonce (pas de contrainte unique, donc pas de migration).
+      - Annonces (R-39, R-40) : `DELETE` archive une annonce qui a des commandes (204, plus
+        de 500) ; action `archive` ; le vendeur accède à toutes ses annonces.
+      - Offres de prix (R-41, R-43) : contrainte partielle `unique_open_offer_per_buyer`
+        (migration `marketplace/0006`), prix obligatoire et positif pour `counter`, réponses
+        sous `select_for_update`.
+      - Admin (R-44) : vendeur d'une annonce et statut d'une offre en lecture seule ; Groupes
+        et Jetons réservés au superutilisateur ; refresh token jamais affiché ; un staff ne
+        modifie plus `is_courier` sur sa fiche ; `Delivery.courier` et `previous_courier` en
+        `PROTECT` (migration `logistics/0006`, sans effet en base).
+      - Garde-fou : `back_sentaa/test_viewset_permissions.py` parcourt les routes. Un nouveau
+        ViewSet exposant update ou destroy le fait échouer tant qu'il n'est pas couvert.
+    - Ajouts au tableau de la spec, même objectif :
+      - `Listing.company` avait la même faille que R-32 : n'importe qui pouvait afficher le
+        badge vérifié d'une autre entreprise. Refusé (400) si ce n'est pas la sienne.
+      - Prix d'annonce et d'offre entiers en FCFA, coordonnées de destination bornées : deux
+        points relevés aux lots précédents et rattachés à ce lot.
+    - **Changements de contrat pour l'app Flutter** :
+      - `PUT`/`PATCH /api/job-applications/{id}/` n'existent plus : retirer puis repostuler.
+        `GET /api/job-applications/?role=recruiter|applicant` ; sans `role`, inchangé.
+      - `POST /api/job-offers/{id}/activate/` et `/deactivate/`. `company` et `company_name`
+        envoyés sont ignorés.
+      - `POST /api/listings/{id}/archive/`. `GET /api/listings/?seller=<son id>` n'affiche les
+        annonces archivées qu'avec `&status=archived`.
+      - Offre de prix : 400 si une négociation est déjà ouverte ; prix avec centimes refusé.
+    - [ ] Avant le merge : vérifier qu'aucun écran Flutter ne modifie une candidature.
+    - [ ] Après le déploiement sur staging : chercher les rattachements frauduleux antérieurs,
+      `JobOffer.objects.filter(company__isnull=False).exclude(company__owner=F("recruiter"))`
+      et `Listing.objects.filter(company__isnull=False).exclude(company__owner=F("seller"))`.
+  - Relevé pendant le lot 2, hors scope :
+    - Aucune action ne remet en vente une annonce archivée (seul l'admin le peut) : décision
+      produit.
+    - Une offre d'emploi désactivée par le staff peut être réactivée par son recruteur : il
+      faudra un état de modération distinct (SPEC-09).
+    - Supprimer une offre d'emploi supprime encore ses candidatures en cascade, et un candidat
+      refusé peut retirer sa candidature puis repostuler.
 - [ ] SPEC-05 — Authentification et compte (P1)
 - [ ] SPEC-06 — Données personnelles et conformité (P0 lot 1 : CV publics)
   - Décision 1 (stockage des CV, R-56), tranchée par le développeur (2026-12-08) : **bucket

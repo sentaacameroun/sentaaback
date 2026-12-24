@@ -2,6 +2,9 @@ import uuid
 
 from django.conf import settings
 from django.db import models
+from django.db import transaction
+
+from marketplace.stock import lock_listing
 
 
 class Conversation(models.Model):
@@ -30,15 +33,21 @@ class Conversation(models.Model):
 
     @classmethod
     def get_or_create_for_listing(cls, buyer, seller, listing):
-        conversation = (
-            cls.objects.filter(listing=listing, participants=buyer)
-            .filter(participants=seller)
-            .first()
+        existing = cls.objects.filter(listing=listing, participants=buyer).filter(
+            participants=seller
         )
+        conversation = existing.first()
         if conversation:
             return conversation, False
-        conversation = cls.objects.create(listing=listing)
-        conversation.participants.set([buyer, seller])
+        with transaction.atomic():
+            # L'annonce sert de verrou (SPEC-04, R-36) : de deux ouvertures simultanées, la
+            # seconde attend, puis retrouve la conversation créée par la première.
+            lock_listing(listing.pk)
+            conversation = existing.first()
+            if conversation:
+                return conversation, False
+            conversation = cls.objects.create(listing=listing)
+            conversation.participants.set([buyer, seller])
         return conversation, True
 
     def __str__(self):

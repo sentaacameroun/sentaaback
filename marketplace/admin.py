@@ -55,6 +55,11 @@ class ListingAdmin(SaveChangedFieldsOnlyMixin, SentaaModelAdmin):
     list_editable = ("status", "is_promoted")
     inlines = [ListingImageInline]
 
+    def get_readonly_fields(self, request, obj=None):
+        # Le vendeur est le bénéficiaire du reversement de chaque commande (SPEC-04, R-44).
+        readonly = super().get_readonly_fields(request, obj)
+        return (*readonly, "seller") if obj else readonly
+
     @display(description="Prix", ordering="price")
     def price_display(self, obj):
         return format_money(obj.price)
@@ -81,6 +86,9 @@ class OfferAdmin(SentaaModelAdmin):
         "buyer",
         "proposed_price",
         "quantity",
+        # Rouvrir une offre peut heurter `unique_open_offer_per_buyer`, et l'accepter ici ne
+        # lui donnerait pas de date de validité.
+        "status",
         "accepted_at",
         "expires_at",
         "last_offered_by",
