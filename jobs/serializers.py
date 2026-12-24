@@ -123,7 +123,7 @@ class JobApplicationSerializer(serializers.ModelSerializer):
         return value
 
     def validate_job(self, value):
-        if not value.is_active:
+        if not (value.is_active and value.recruiter.is_active):
             raise serializers.ValidationError("Cette offre n'est plus active.")
         user = self.context["request"].user
         if value.recruiter_id == user.id:

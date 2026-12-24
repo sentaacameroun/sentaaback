@@ -45,7 +45,7 @@ class JobOfferViewSet(viewsets.ModelViewSet):
         # Le public ne voit que les offres actives. Leur auteur retrouve aussi celles qu'il
         # a désactivées : une par une, ou en liste (Espace Entreprise > Mes offres,
         # `?recruiter=<son_id>`).
-        visible = Q(is_active=True)
+        visible = JobOffer.PUBLISHED
         user = self.request.user
         own_list = self.request.query_params.get("recruiter") == str(user.pk)
         if user.is_authenticated and (self.action != "list" or own_list):
@@ -106,7 +106,9 @@ class JobOfferViewSet(viewsets.ModelViewSet):
 
     @action(detail=False)
     def favorites(self, request):
-        queryset = JobOffer.objects.filter(favorited_by__user=request.user).distinct()
+        queryset = JobOffer.objects.filter(
+            favorited_by__user=request.user, recruiter__is_active=True
+        ).distinct()
         page = self.paginate_queryset(queryset)
         serializer = self.get_serializer(
             page if page is not None else queryset, many=True

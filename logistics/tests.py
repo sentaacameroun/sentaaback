@@ -13,12 +13,12 @@ from django.urls import re_path
 from django.urls import reverse
 from rest_framework.test import APIClient
 from rest_framework.test import APITestCase
-from rest_framework_simplejwt.tokens import RefreshToken
 
 from .consumers import CourierDispatchConsumer
 from .models import Delivery
 from .services import notify_nearby_couriers
-from chat.middleware import JWTAuthMiddleware
+from chat.middleware import TicketAuthMiddleware
+from chat.tickets import issue_ticket
 from escrow.models import Order
 from escrow.models import Payout
 from escrow.services.delivery_hooks import on_order_paid
@@ -419,25 +419,25 @@ class CourierDispatchTests(TransactionTestCase):
                 re_path(r"^ws/courier/dispatch/$", CourierDispatchConsumer.as_asgi()),
             ]
         )
-        return JWTAuthMiddleware(router)
+        return TicketAuthMiddleware(router)
 
     @database_sync_to_async
-    def _token(self, user):
-        return str(RefreshToken.for_user(user).access_token)
+    def _ticket(self, user):
+        return issue_ticket(user)
 
     async def test_only_nearby_available_courier_is_notified(self):
-        token = await self._token(self.near_courier)
-        token1 = await self._token(self.far_courier)
-        token2 = await self._token(self.offline_courier)
+        ticket = await self._ticket(self.near_courier)
+        ticket1 = await self._ticket(self.far_courier)
+        ticket2 = await self._ticket(self.offline_courier)
         near_comm = WebsocketCommunicator(
-            self._app(), f"/ws/courier/dispatch/?token={token}"
+            self._app(), f"/ws/courier/dispatch/?ticket={ticket}"
         )
         far_comm = WebsocketCommunicator(
-            self._app(), f"/ws/courier/dispatch/?token={token1}"
+            self._app(), f"/ws/courier/dispatch/?ticket={ticket1}"
         )
         offline_comm = WebsocketCommunicator(
             self._app(),
-            f"/ws/courier/dispatch/?token={token2}",
+            f"/ws/courier/dispatch/?ticket={ticket2}",
         )
         self.assertTrue((await near_comm.connect())[0])
         self.assertTrue((await far_comm.connect())[0])
@@ -466,9 +466,9 @@ class CourierDispatchTests(TransactionTestCase):
         stranger = await database_sync_to_async(User.objects.create_user)(
             phone_number="+237611100099", first_name="S", last_name="T"
         )
-        token = await self._token(stranger)
+        ticket = await self._ticket(stranger)
         comm = WebsocketCommunicator(
-            self._app(), f"/ws/courier/dispatch/?token={token}"
+            self._app(), f"/ws/courier/dispatch/?ticket={ticket}"
         )
         connected, _ = await comm.connect()
         self.assertFalse(connected)

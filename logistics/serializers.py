@@ -48,7 +48,7 @@ class DeliverySerializer(serializers.ModelSerializer):
 
 class DeliveryAssignSerializer(serializers.Serializer):
     courier = serializers.PrimaryKeyRelatedField(
-        queryset=User.objects.filter(is_courier=True)
+        queryset=User.objects.filter(is_active=True, is_courier=True)
     )
 
 

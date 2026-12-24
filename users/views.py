@@ -7,9 +7,11 @@ from django.db import IntegrityError
 from django.db import transaction
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import inline_serializer
 from drf_spectacular.utils import OpenApiResponse
 from rest_framework import mixins
 from rest_framework import permissions
+from rest_framework import serializers
 from rest_framework import status
 from rest_framework import viewsets
 from rest_framework.decorators import action
@@ -28,12 +30,18 @@ from users.serializers import OTPRequestSerializer
 from users.serializers import OTPVerifySerializer
 from users.serializers import PayoutAccountSerializer
 from users.serializers import PayoutAccountVerifySerializer
+from users.serializers import PhoneChangeConfirmSerializer
+from users.serializers import PhoneChangeSerializer
 from users.serializers import RegisterSerializer
 from users.serializers import UserSerializer
 from users.services.accounts import change_email
+from users.services.accounts import change_phone
 from users.services.accounts import log_in
 from users.services.accounts import send_email_change_code
 from users.services.accounts import send_login_code
+from users.services.accounts import send_phone_change_code
+from users.services.deletion import DeletionRefused
+from users.services.deletion import request_deletion
 from users.services.otpservice import OTPSendError
 from users.services.payoutaccounts import AccountNotVerified
 from users.services.payoutaccounts import MissingEmail
@@ -64,6 +72,13 @@ _LIMITED = OpenApiResponse(
     description="Trop d'envois ou d'essais : attendre `Retry-After` secondes"
 )
 _SEND_FAILED = OpenApiResponse(description="L'email n'a pas pu être envoyé")
+
+
+def _missing_email():
+    return Response(
+        {"error": "Ajoute d'abord un email à ton compte : il reçoit le code."},
+        status=400,
+    )
 
 
 class RegisterView(CodeView):
@@ -138,7 +153,7 @@ class LoginOTPVerifyView(CodeView):
     def post(self, request):
         serializer = OTPVerifySerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = log_in(
+        user, deletion_cancelled = log_in(
             serializer.validated_data["email"], serializer.validated_data["otp_code"]
         )
         if user is None:
@@ -149,6 +164,7 @@ class LoginOTPVerifyView(CodeView):
                 "refresh": str(refresh),
                 "access": str(refresh.access_token),
                 "user": UserSerializer(user).data,
+                "deletion_cancelled": deletion_cancelled,
             }
         )
 
@@ -253,6 +269,114 @@ class EmailChangeConfirmView(CodeView):
         return Response(UserSerializer(request.user).data)
 
 
+class PhoneChangeView(CodeView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    @extend_schema(
+        summary="Changer de numéro : envoyer un code à l'email du membre",
+        request=PhoneChangeSerializer,
+        responses={
+            200: OpenApiResponse(description="Code envoyé"),
+            400: OpenApiResponse(description="Numéro invalide ou déjà utilisé"),
+            429: _LIMITED,
+            502: _SEND_FAILED,
+        },
+        tags=["Compte"],
+    )
+    def post(self, request):
+        serializer = PhoneChangeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if not request.user.email:
+            return _missing_email()
+        try:
+            send_phone_change_code(
+                request.user, serializer.validated_data["phone_number"]
+            )
+        except OTPSendError:
+            return Response(
+                {"error": "Échec de l'envoi du code, réessayez."}, status=502
+            )
+        return Response({"message": "Code envoyé à ton adresse email."})
+
+
+class PhoneChangeConfirmView(CodeView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    @extend_schema(
+        summary="Changer de numéro : confirmer avec le code reçu",
+        request=PhoneChangeConfirmSerializer,
+        responses={
+            200: UserSerializer,
+            400: OpenApiResponse(description="Code invalide ou numéro déjà utilisé"),
+            429: _LIMITED,
+        },
+        tags=["Compte"],
+    )
+    def post(self, request):
+        serializer = PhoneChangeConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        if not request.user.email:
+            return _missing_email()
+        data = serializer.validated_data
+        try:
+            changed = change_phone(request.user, data["phone_number"], data["otp_code"])
+        except IntegrityError:  # numéro pris entre la validation et l'écriture
+            return Response(
+                {"phone_number": ["Ce numéro est déjà utilisé."]}, status=400
+            )
+        if not changed:
+            return Response({"error": "Code invalide ou expiré."}, status=400)
+        return Response(UserSerializer(request.user).data)
+
+
+class AccountDeletionView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    @extend_schema(
+        summary="Supprimer son compte (annulable en se reconnectant)",
+        description="Désactive le compte et ferme toutes ses sessions immédiatement.",
+        request=None,
+        responses={
+            200: inline_serializer(
+                "AccountDeletion",
+                {
+                    "message": serializers.CharField(),
+                    "deletion_date": serializers.DateTimeField(),
+                },
+            ),
+            409: inline_serializer(
+                "AccountDeletionRefused",
+                {
+                    "error": serializers.CharField(),
+                    "orders": serializers.IntegerField(),
+                    "deliveries": serializers.IntegerField(),
+                    "payouts": serializers.IntegerField(),
+                },
+            ),
+        },
+        tags=["Compte"],
+    )
+    def post(self, request):
+        try:
+            deletion_date = request_deletion(request.user)
+        except DeletionRefused as exc:
+            return Response(
+                {
+                    "error": "Termine d'abord tes commandes, livraisons et paiements "
+                    "en cours.",
+                    **exc.commitments,
+                },
+                status=409,
+            )
+        return Response(
+            {
+                "message": "Compte désactivé. Reconnecte-toi avant la date de "
+                "suppression pour annuler.",
+                "deletion_date": deletion_date,
+            }
+        )
+
+
 class ApplyCourierView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -309,13 +433,6 @@ class ApplyCourierView(APIView):
         return Response(
             {"detail": "Candidature envoyée, en attente de validation."}, status=201
         )
-
-
-def _missing_email():
-    return Response(
-        {"error": "Ajoute d'abord un email à ton compte : il reçoit le code."},
-        status=400,
-    )
 
 
 @extend_schema(tags=["Comptes de paiement"])

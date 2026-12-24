@@ -1,13 +1,13 @@
 from channels.db import database_sync_to_async
-from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from django.db import transaction
 
 from chat.models import Conversation
 from chat.models import Message
+from common.websocket import MemberConsumer
 from notifications.tasks import send_push_notification_task
 
 
-class ChatConsumer(AsyncJsonWebsocketConsumer):
+class ChatConsumer(MemberConsumer):
     async def connect(self):
         self.conversation_id = self.scope["url_route"]["kwargs"]["conversation_id"]
         user = self.scope["user"]
@@ -20,13 +20,7 @@ class ChatConsumer(AsyncJsonWebsocketConsumer):
             await self.close(code=4003)
             return
 
-        self.group_name = f"chat_{self.conversation_id}"
-        await self.channel_layer.group_add(self.group_name, self.channel_name)
-        await self.accept()
-
-    async def disconnect(self, close_code):
-        if hasattr(self, "group_name"):
-            await self.channel_layer.group_discard(self.group_name, self.channel_name)
+        await self.accept_in_group(f"chat_{self.conversation_id}")
 
     async def receive_json(self, content, **kwargs):
         body = (content.get("body") or "").strip()

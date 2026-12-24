@@ -62,6 +62,9 @@ class Listing(models.Model):
         ("sold", "Vendu"),
         ("archived", "Archivé"),
     )
+    # Proposée aux acheteurs : les annonces d'un membre inactif (suppression demandée, ou
+    # compte désactivé par le staff) disparaissent, et reviennent s'il redevient actif.
+    ON_SALE = models.Q(status="active", seller__is_active=True)
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     seller = models.ForeignKey(User, on_delete=models.CASCADE, related_name="listings")

@@ -1,14 +1,46 @@
+from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import inline_serializer
 from rest_framework import mixins
 from rest_framework import permissions
+from rest_framework import serializers
 from rest_framework import viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
 
 from chat.models import Conversation
 from chat.permissions import IsConversationParticipant
 from chat.serializers import ConversationCreateSerializer
 from chat.serializers import ConversationSerializer
 from chat.serializers import MessageSerializer
+from chat.tickets import issue_ticket
+from chat.tickets import TTL_SECONDS
+
+
+class WebSocketTicketView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+    # Un ticket par (re)connexion : ne consomme pas le quota général du membre.
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "ws_ticket"
+
+    @extend_schema(
+        summary="Ticket pour ouvrir un WebSocket (`/ws/...?ticket=`)",
+        description="Valable 30 secondes, pour une seule connexion.",
+        request=None,
+        responses=inline_serializer(
+            "WebSocketTicket",
+            {
+                "ticket": serializers.CharField(),
+                "expires_in": serializers.IntegerField(),
+            },
+        ),
+        tags=["Temps réel"],
+    )
+    def post(self, request):
+        return Response(
+            {"ticket": issue_ticket(request.user), "expires_in": TTL_SECONDS}
+        )
 
 
 class ConversationViewSet(

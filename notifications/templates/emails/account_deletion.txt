@@ -1,0 +1,8 @@
+{% extends "emails/base_email.txt" %}
+{% block content %}Bonjour,
+
+Votre compte Senta'a est désactivé, comme demandé. Il sera supprimé à partir du
+{{ deletion_date }}.
+
+Vous avez changé d'avis, ou vous n'êtes pas à l'origine de cette demande ? Pour annuler la
+suppression, reconnectez-vous à l'application avant cette date.{% endblock %}

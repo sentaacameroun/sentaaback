@@ -66,7 +66,7 @@ class ListingViewSet(viewsets.ModelViewSet):
     _listings = Listing.objects.select_related(
         "seller", "category", "company"
     ).prefetch_related("images")
-    queryset = _listings.filter(status="active")
+    queryset = _listings.filter(Listing.ON_SALE)
     serializer_class = ListingSerializer
     filter_backends = [
         DjangoFilterBackend,
@@ -245,7 +245,9 @@ class ListingViewSet(viewsets.ModelViewSet):
     @action(detail=False)
     def favorites(self, request):
         queryset = (
-            Listing.objects.filter(favorited_by__user=request.user)
+            Listing.objects.filter(
+                favorited_by__user=request.user, seller__is_active=True
+            )
             .select_related("seller", "category", "company")
             .prefetch_related("images")
             .distinct()

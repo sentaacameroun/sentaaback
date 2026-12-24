@@ -30,6 +30,21 @@ class NormalizedEmailField(serializers.EmailField):
 _established_accounts = User.objects.exclude(is_active=False, registration_pending=True)
 
 
+def _accepted_country(value):
+    if value.country_code not in settings.REGISTRATION_COUNTRY_CODES:
+        accepted = ", ".join(f"+{c}" for c in settings.REGISTRATION_COUNTRY_CODES)
+        raise serializers.ValidationError(f"Indicatifs acceptés : {accepted}.")
+
+
+def _new_phone_validators():
+    return [
+        _accepted_country,
+        UniqueValidator(
+            queryset=_established_accounts, message="Ce numéro est déjà utilisé."
+        ),
+    ]
+
+
 def _unused_email():
     return UniqueValidator(
         queryset=_established_accounts, message="Cet email est déjà utilisé."
@@ -65,8 +80,9 @@ class UserSerializer(serializers.ModelSerializer):
 
         read_only_fields = [
             "id",
+            # Changés par /me/phone/change/ et /me/email/change/, après vérification.
             "phone_number",
-            "email",  # changé par /me/email/change/, après vérification
+            "email",
             "is_seller",
             "is_recruiter",
             "is_courier",
@@ -86,25 +102,13 @@ class UserSerializer(serializers.ModelSerializer):
 
 
 class RegisterSerializer(serializers.ModelSerializer):
-    phone_number = PhoneNumberField(
-        validators=[
-            UniqueValidator(
-                queryset=_established_accounts, message="Ce numéro est déjà utilisé."
-            )
-        ]
-    )
+    phone_number = PhoneNumberField(validators=_new_phone_validators())
     email = NormalizedEmailField(validators=[_unused_email()])
 
     class Meta:
         model = User
         fields = ["phone_number", "first_name", "last_name", "email", "password"]
         extra_kwargs = {"password": {"write_only": True}}
-
-    def validate_phone_number(self, value):
-        if value.country_code not in settings.REGISTRATION_COUNTRY_CODES:
-            accepted = ", ".join(f"+{c}" for c in settings.REGISTRATION_COUNTRY_CODES)
-            raise serializers.ValidationError(f"Indicatifs acceptés : {accepted}.")
-        return value
 
     def create(self, validated_data):
         try:
@@ -130,6 +134,14 @@ class EmailChangeSerializer(serializers.Serializer):
 
 
 class EmailChangeConfirmSerializer(EmailChangeSerializer):
+    otp_code = serializers.CharField(max_length=6, min_length=6)
+
+
+class PhoneChangeSerializer(serializers.Serializer):
+    phone_number = PhoneNumberField(validators=_new_phone_validators())
+
+
+class PhoneChangeConfirmSerializer(PhoneChangeSerializer):
     otp_code = serializers.CharField(max_length=6, min_length=6)
 
 

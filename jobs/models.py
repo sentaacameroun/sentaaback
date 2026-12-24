@@ -8,6 +8,9 @@ from jobs.storage import get_private_storage
 
 
 class JobOffer(models.Model):
+    # Visible du public : celles d'un recruteur inactif disparaissent (voir Listing.ON_SALE).
+    PUBLISHED = models.Q(is_active=True, recruiter__is_active=True)
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     recruiter = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="posted_jobs"

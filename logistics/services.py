@@ -88,6 +88,7 @@ def notify_nearby_couriers(delivery, radius_km=5, limit=5):
     from users.models import User
 
     candidates = User.objects.filter(
+        is_active=True,
         is_courier=True,
         is_available=True,
         latitude__isnull=False,
