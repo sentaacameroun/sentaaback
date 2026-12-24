@@ -1,27 +1,44 @@
+from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import IntegrityError
 from phonenumber_field.serializerfields import PhoneNumberField
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 
 from common.images.fields import CloudinaryImageField
 from users.models import PayoutAccount
+from users.services.accounts import register_account
 
 User = get_user_model()
+
+
+class NormalizedEmailField(serializers.EmailField):
+    """Email en minuscules : il identifie le compte et ses codes."""
+
+    default_error_messages = {
+        "required": "L'email est obligatoire : c'est lui qui reçoit le code."
+    }
+
+    def __init__(self, **kwargs):
+        super().__init__(max_length=254, **kwargs)
+
+    def to_internal_value(self, data):
+        return super().to_internal_value(data).lower()
+
+
+# Une inscription non vérifiée ne réserve ni son email ni son numéro.
+_established_accounts = User.objects.exclude(is_active=False, registration_pending=True)
+
+
+def _unused_email():
+    return UniqueValidator(
+        queryset=_established_accounts, message="Cet email est déjà utilisé."
+    )
 
 
 class UserSerializer(serializers.ModelSerializer):
     courier_id_document = CloudinaryImageField(
         read_only=True, variant="full", signed=True
-    )
-    email = serializers.EmailField(
-        required=False,
-        allow_null=True,
-        allow_blank=False,
-        validators=[
-            UniqueValidator(
-                queryset=User.objects.all(), message="Cet email est déjà utilisé."
-            )
-        ],
     )
 
     class Meta:
@@ -49,6 +66,7 @@ class UserSerializer(serializers.ModelSerializer):
         read_only_fields = [
             "id",
             "phone_number",
+            "email",  # changé par /me/email/change/, après vérification
             "is_seller",
             "is_recruiter",
             "is_courier",
@@ -68,57 +86,51 @@ class UserSerializer(serializers.ModelSerializer):
 
 
 class RegisterSerializer(serializers.ModelSerializer):
-    phone_number = PhoneNumberField()
-    email = serializers.EmailField(
-        required=False,
-        allow_null=True,
+    phone_number = PhoneNumberField(
         validators=[
             UniqueValidator(
-                queryset=User.objects.all(), message="Cet email est déjà utilisé."
+                queryset=_established_accounts, message="Ce numéro est déjà utilisé."
             )
-        ],
+        ]
     )
+    email = NormalizedEmailField(validators=[_unused_email()])
 
     class Meta:
         model = User
         fields = ["phone_number", "first_name", "last_name", "email", "password"]
         extra_kwargs = {"password": {"write_only": True}}
 
+    def validate_phone_number(self, value):
+        if value.country_code not in settings.REGISTRATION_COUNTRY_CODES:
+            accepted = ", ".join(f"+{c}" for c in settings.REGISTRATION_COUNTRY_CODES)
+            raise serializers.ValidationError(f"Indicatifs acceptés : {accepted}.")
+        return value
+
     def create(self, validated_data):
-        return User.objects.create_user(**validated_data)
+        try:
+            return register_account(**validated_data)
+        except IntegrityError:  # deux inscriptions simultanées
+            raise serializers.ValidationError(
+                {"email": ["Cet email ou ce numéro vient d'être utilisé."]}
+            ) from None
 
 
 class OTPRequestSerializer(serializers.Serializer):
-    phone_number = PhoneNumberField(required=False)
-    email = serializers.EmailField(required=False)
-
-    def validate(self, data):
-        phone = data.get("phone_number")
-        email = data.get("email")
-        if not phone and not email:
-            raise serializers.ValidationError("Fournir phone_number ou email.")
-        if phone and email:
-            raise serializers.ValidationError(
-                "Fournir phone_number OU email, pas les deux."
-            )
-        return data
+    # Email seul : le numéro est déclaré, jamais vérifié tant que l'envoi de SMS n'est pas
+    # activé. Un code par SMS ouvrirait le compte au vrai titulaire du numéro.
+    email = NormalizedEmailField()
 
 
-class OTPVerifySerializer(serializers.Serializer):
-    phone_number = PhoneNumberField(required=False)
-    email = serializers.EmailField(required=False)
+class OTPVerifySerializer(OTPRequestSerializer):
     otp_code = serializers.CharField(max_length=6, min_length=6)
 
-    def validate(self, data):
-        phone = data.get("phone_number")
-        email = data.get("email")
-        if not phone and not email:
-            raise serializers.ValidationError("Fournir phone_number ou email.")
-        if phone and email:
-            raise serializers.ValidationError(
-                "Fournir phone_number OU email, pas les deux."
-            )
-        return data
+
+class EmailChangeSerializer(serializers.Serializer):
+    email = NormalizedEmailField(validators=[_unused_email()])
+
+
+class EmailChangeConfirmSerializer(EmailChangeSerializer):
+    otp_code = serializers.CharField(max_length=6, min_length=6)
 
 
 class PayoutAccountSerializer(serializers.ModelSerializer):

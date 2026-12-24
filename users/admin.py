@@ -66,11 +66,17 @@ class CustomUserAdmin(UserAdmin, SentaaModelAdmin):
         "courier_application_status",
         "is_staff",
         "is_active",
+        "registration_pending",
         "newsletter_opt_in",
     )
 
     search_fields = ("phone_number", "first_name", "last_name", "email")
-    readonly_fields = ("date_joined", "last_login", "courier_id_document_preview")
+    readonly_fields = (
+        "date_joined",
+        "last_login",
+        "courier_id_document_preview",
+        "registration_pending",
+    )
     fieldsets = (
         (None, {"fields": ("phone_number", "password")}),
         (
@@ -87,6 +93,7 @@ class CustomUserAdmin(UserAdmin, SentaaModelAdmin):
                     "courier_application_status",
                     "courier_id_document_preview",
                     "is_active",
+                    "registration_pending",
                     "is_staff",
                     "is_superuser",
                 ),
@@ -111,6 +118,10 @@ class CustomUserAdmin(UserAdmin, SentaaModelAdmin):
         if request.user.is_superuser:
             return readonly
         readonly = (*readonly, "is_staff", "is_superuser")
+        if obj is not None and not request.user.has_perm("users.change_identity"):
+            # L'email ouvre le compte : le changer, c'est pouvoir s'y connecter puis en
+            # détourner les reversements. Réservé au support qui a vérifié l'identité.
+            readonly += ("email", "phone_number")
         if obj is not None and obj.pk == request.user.pk:
             # Un staff n'approuve pas sa propre candidature de coursier (SPEC-04, R-44).
             readonly += ("is_courier", "courier_application_status")

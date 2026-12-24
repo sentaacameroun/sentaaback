@@ -1,0 +1,10 @@
+{% extends "emails/base_email.html" %}
+
+{% block title %}L'email de votre compte a changé — Senta'a{% endblock %}
+{% block preheader %}Votre compte Senta'a utilise désormais une autre adresse.{% endblock %}
+
+{% block content %}
+<p style="margin:0 0 16px;">Bonjour,</p>
+<p style="margin:0 0 16px;">L'adresse email de votre compte Senta'a vient d'être remplacée. Vos prochains codes de connexion seront envoyés à la nouvelle adresse.</p>
+<p style="margin:0;">Si vous n'êtes pas à l'origine de ce changement, contactez le support tout de suite.</p>
+{% endblock %}
