@@ -706,7 +706,9 @@ ici.
 - [ ] SPEC-02 — Reversements fiables (P0)
   - Décisions tranchées par le développeur (2026-12-22) :
     - Décision 1 (compte de paiement) : numéro **distinct** du numéro de connexion, vérifié
-      par un code SMS envoyé dessus.
+      par un code SMS envoyé dessus. **Remplacée le 2026-12-24**, faute de budget SMS : code
+      envoyé à l'**email** du titulaire et numéro **saisi deux fois**. Risque accepté : rien ne
+      prouve que le numéro est le bon, une erreur répétée deux fois paie quelqu'un d'autre.
     - Décision 2 (opérateur) : **déclaré** par l'utilisateur, pas déduit du préfixe.
     - Décision 3 (sans compte) : **seul le reversement est bloqué**, fonds conservés, reprise
       dès la vérification d'un compte.
@@ -748,14 +750,28 @@ ici.
       `users/permissions.py`, `users/admin.py`, `.env.example`.
     - `PAYOUT_RECONCILIATION_MINUTES` disparaît, remplacé par `PAYOUT_STUCK_ALERT_MINUTES`
       (120).
-    - [ ] Avant le déploiement : `SMS_BACKEND=twilio` et clés Twilio (sinon aucun code n'est
-      reçu et aucun compte ne peut être vérifié) ; écran « compte de paiement » dans l'app.
+    - [ ] Avant le déploiement : `EMAIL_HOST` renseigné (sinon aucun code n'est reçu et aucun
+      compte ne peut être vérifié) ; écran « compte de paiement » dans l'app.
     - [ ] Pendant le déploiement : arrêter `celery_worker` et `celery_beat` avant la
       migration (l'ancien code pourrait relancer un virement pendant la reprise), puis donner
       `view_payout` (et `relaunch_payout` aux personnes habilitées) aux groupes staff.
     - [ ] À vérifier en sandbox : format réel de `GET /channels` (la doc publique et le skill
       divergent ; lecture tolérante) et présence de `merchant_reference` et `amount` dans
       `GET /transfers/{trf}` (sans `amount`, aucun rattachement manuel n'est possible).
+  - [ ] Vérification des comptes de paiement par email (branche
+    `feat/spec-02-payout-email-code`, à merger après SPEC-05 lot 1).
+    - [x] Code (2026-12-24). `DEBUG=False pytest` : 598 passed (6 tests échouaient avant
+      correctif) ; `ruff` et `black` propres. Mêmes réserves que SPEC-05 lot 1 (faux Redis).
+      Migration jouée sur des comptes existants, puis en retour arrière.
+      - `PAYOUT_ACCOUNT_CODE_CHANNEL` : `email` (défaut) ou `sms`. L'email rappelle
+        l'opérateur et le numéro, pour repérer une erreur avant de confirmer.
+      - `PayoutAccount.verified_by` (migration `users/0010`) garde le canal utilisé, visible et
+        filtrable dans l'admin.
+    - **Changement de contrat pour l'app Flutter** : `POST /api/me/payout-accounts/` exige
+      `msisdn_confirm` ; le code arrive par email. 400 si le membre n'a pas d'email.
+    - [ ] Quand le budget SMS sera décidé : enregistrer l'expéditeur chez MTN (environ 3
+      semaines), passer `PAYOUT_ACCOUNT_CODE_CHANNEL=sms` et `SMS_BACKEND=twilio`, puis faire
+      revérifier les comptes `verified_by="email"` (parcours à coder).
   - Hors scope, relevé pendant l'implémentation :
     - Webhooks `transfer.*` toujours ignorés (`escrow/views.py`) : ils permettraient de
       rattacher seuls un transfert dont la réponse est perdue, et d'alerter sur
@@ -1013,16 +1029,14 @@ ici.
   - [ ] Lot 2 — connexion avec Google. Il faut les identifiants client Google (Android, iOS,
     web).
   - [ ] Lot 3 — changement de numéro, suppression de compte, WebSocket (R-51, R-52, R-53).
-  - **Ouvert, bloque les reversements** : un compte de paiement se vérifie par SMS (décision 1
-    de SPEC-02). Sans budget SMS, aucun vendeur ni livreur ne peut en activer un, donc être
-    payé. Décision produit à prendre.
+  - Comptes de paiement : vérifiés par email en attendant les SMS (voir SPEC-02, décision 1).
   - Relevé pendant le lot 1, hors scope :
     - N'importe qui peut bloquer 30 min la connexion d'un email en entrant 5 codes faux
       (conséquence de la décision 4). La connexion Google offrira une autre entrée.
     - Un numéro non vérifié peut être celui d'un autre : son titulaire ne peut alors plus
       s'inscrire avec. Le support corrige dans l'admin (`change_identity`).
-    - `SMS_BACKEND=console` écrit les codes des comptes de paiement dans les logs, y compris
-      hors DEBUG.
+    - `SMS_BACKEND=console` écrit les codes SMS dans les logs, y compris hors DEBUG (sans
+      effet tant que tout part par email).
     - django-axes bloque par adresse IP et n'est pas réglé pour les proxys : à vérifier, un
       blocage de l'admin pourrait toucher tout le monde.
 - [ ] SPEC-06 — Données personnelles et conformité (P0 lot 1 : CV publics)

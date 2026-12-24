@@ -135,8 +135,10 @@ class User(AbstractBaseUser, PermissionsMixin):
 class PayoutAccount(models.Model):
     """
     Compte Mobile Money sur lequel un vendeur ou un livreur est payé (SPEC-02), distinct du
-    numéro de connexion. L'opérateur est déclaré par l'utilisateur (la portabilité rend le
-    préfixe peu fiable) et le numéro vérifié par un code envoyé dessus.
+    numéro de téléphone. L'opérateur est déclaré par l'utilisateur (la portabilité rend le
+    préfixe peu fiable). Un code confirme le compte : `verified_by` dit s'il a été envoyé sur
+    le numéro (« sms », qui le prouve) ou à l'email du titulaire (« email », qui prouve
+    seulement que la demande vient de lui, faute de budget SMS).
 
     Numéro et opérateur ne changent jamais : un nouveau numéro est un nouveau compte, pour
     que les reversements passés gardent leur destination réelle.
@@ -153,7 +155,14 @@ class PayoutAccount(models.Model):
     )
     operator = models.CharField("opérateur", max_length=10, choices=OPERATORS)
     msisdn = PhoneNumberField("numéro")
+    VERIFICATION_CHANNELS = (
+        ("sms", "SMS sur ce numéro"),
+        ("email", "Email du titulaire"),
+    )
     verified_at = models.DateTimeField("vérifié le", null=True, blank=True)
+    verified_by = models.CharField(
+        "vérifié par", max_length=5, choices=VERIFICATION_CHANNELS, blank=True
+    )
     is_default = models.BooleanField("compte actif", default=False)
     created_at = models.DateTimeField("créé le", auto_now_add=True)
 

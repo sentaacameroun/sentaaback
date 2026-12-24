@@ -135,6 +135,9 @@ class EmailChangeConfirmSerializer(EmailChangeSerializer):
 
 class PayoutAccountSerializer(serializers.ModelSerializer):
     msisdn = PhoneNumberField()
+    # Double saisie : sans SMS, rien d'autre ne détecte un numéro mal tapé, et l'argent
+    # partirait chez quelqu'un d'autre.
+    msisdn_confirm = PhoneNumberField(write_only=True)
     is_verified = serializers.SerializerMethodField()
 
     class Meta:
@@ -143,6 +146,7 @@ class PayoutAccountSerializer(serializers.ModelSerializer):
             "id",
             "operator",
             "msisdn",
+            "msisdn_confirm",
             "is_verified",
             "is_default",
             "created_at",
@@ -158,6 +162,13 @@ class PayoutAccountSerializer(serializers.ModelSerializer):
                 "Seuls les numéros camerounais (+237) peuvent recevoir un paiement."
             )
         return value
+
+    def validate(self, attrs):
+        if attrs.pop("msisdn_confirm") != attrs["msisdn"]:
+            raise serializers.ValidationError(
+                {"msisdn_confirm": ["Les deux numéros ne sont pas identiques."]}
+            )
+        return attrs
 
 
 class PayoutAccountVerifySerializer(serializers.Serializer):

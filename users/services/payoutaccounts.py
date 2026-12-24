@@ -1,5 +1,6 @@
 """Comptes de paiement des vendeurs et livreurs (SPEC-02) : vérification et activation."""
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
@@ -13,30 +14,53 @@ class AccountNotVerified(Exception):
     """Un compte non vérifié ne peut pas recevoir d'argent."""
 
 
+class MissingEmail(Exception):
+    """Le code part par email et le membre n'en a pas."""
+
+
+def _channel():
+    return "sms" if settings.PAYOUT_ACCOUNT_CODE_CHANNEL == "sms" else "email"
+
+
+def _code_recipient(account):
+    if _channel() == "sms":
+        return str(account.msisdn)
+    if not account.user.email:
+        raise MissingEmail
+    return account.user.email
+
+
 def _otp_purpose(account):
-    # Propre à CE compte : un code de connexion envoyé au même numéro ne peut pas valider un
-    # compte de paiement, et un code de compte de paiement ne permet pas de se connecter.
+    # Propre à CE compte : un code de connexion envoyé au même destinataire ne peut pas valider
+    # un compte de paiement, et un code de compte de paiement ne permet pas de se connecter.
     return f"payout_account:{account.pk}"
 
 
 def send_verification_code(account):
     OTPService.generate_otp(
-        str(account.msisdn),
+        _code_recipient(account),
+        channel=_channel(),
         purpose=_otp_purpose(account),
         message="Senta'a : code pour recevoir tes paiements sur ce numéro : {otp}. "
         "Ne le communique à personne.",
+        # Le numéro figure dans l'email : dernière occasion de repérer une faute de frappe.
+        email_label=(
+            f"pour recevoir vos paiements sur {account.get_operator_display()} "
+            f"{account.msisdn.as_international}"
+        ),
     )
 
 
 def verify_account(account, code):
-    """Valide le code reçu sur le numéro, puis active le compte. `False` si code invalide."""
+    """Valide le code reçu, puis active le compte. `False` si le code est invalide."""
     if not OTPService.verify_otp(
-        str(account.msisdn), code, purpose=_otp_purpose(account)
+        _code_recipient(account), code, purpose=_otp_purpose(account)
     ):
         return False
     with transaction.atomic():
         PayoutAccount.objects.filter(pk=account.pk, verified_at__isnull=True).update(
-            verified_at=timezone.now()
+            verified_at=timezone.now(),
+            verified_by=_channel(),
         )
         activate_account(account)
     return True
