@@ -1,0 +1,10 @@
+{% extends "emails/base_email.html" %}
+
+{% block title %}Suppression de votre compte — Senta'a{% endblock %}
+{% block preheader %}Votre compte Senta'a est désactivé et sera supprimé.{% endblock %}
+
+{% block content %}
+<p style="margin:0 0 16px;">Bonjour,</p>
+<p style="margin:0 0 16px;">Votre compte Senta'a est désactivé, comme demandé. Il sera supprimé à partir du {{ deletion_date }}.</p>
+<p style="margin:0;">Vous avez changé d'avis, ou vous n'êtes pas à l'origine de cette demande ? Reconnectez-vous à l'application avant cette date : la suppression sera annulée.</p>
+{% endblock %}

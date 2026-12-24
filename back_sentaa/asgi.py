@@ -3,7 +3,7 @@ ASGI config for back_sentaa project.
 
 Exposes the ASGI callable as a module-level variable named ``application``.
 Routes HTTP to the classic Django app and WebSockets to Channels
-(chat + suivi coursier temps réel), authentifiés via JWT en query-string.
+(chat + suivi coursier temps réel), authentifiés par ticket à usage unique.
 
 For more information on this file, see
 https://docs.djangoproject.com/en/6.0/howto/deployment/asgi/
@@ -24,7 +24,7 @@ os.environ.setdefault("DJANGO_SETTINGS_MODULE", "back_sentaa.settings")
 # en tête de fichier et réintroduirait l'AppRegistryNotReady sous gunicorn/uvicorn.
 django_asgi_app = get_asgi_application()
 
-from chat.middleware import JWTAuthMiddleware  # noqa: E402
+from chat.middleware import TicketAuthMiddleware  # noqa: E402
 from chat.routing import (  # noqa: E402
     websocket_urlpatterns as chat_websocket_urlpatterns,
 )
@@ -35,7 +35,7 @@ from logistics.routing import (  # noqa: E402
 application = ProtocolTypeRouter(
     {
         "http": django_asgi_app,
-        "websocket": JWTAuthMiddleware(
+        "websocket": TicketAuthMiddleware(
             URLRouter(chat_websocket_urlpatterns + logistics_websocket_urlpatterns)
         ),
     }

@@ -37,22 +37,31 @@ def register_account(**fields):
 def send_login_code(email):
     # Un compte désactivé par le staff ne reçoit pas de code, comme un compte inexistant.
     known = User.objects.filter(
-        Q(is_active=True) | Q(registration_pending=True), email=email
+        Q(is_active=True)
+        | Q(registration_pending=True)
+        | Q(deletion_requested_at__isnull=False),
+        email=email,
     ).exists()
     OTPService.generate_otp(email, channel="email", deliver=known)
 
 
 def log_in(email, code):
     """
-    Renvoie le membre si le code est bon, sinon `None`. Le premier code juste active
-    l'inscription ; il ne réactive jamais un compte désactivé par le staff.
+    Renvoie `(membre, suppression annulée)`, ou `(None, False)` si le code est faux. Le
+    premier code juste active l'inscription, et se reconnecter annule une demande de
+    suppression ; un compte désactivé par le staff n'est jamais réactivé.
     """
     if not OTPService.verify_otp(email, code):
-        return None
+        return None, False
     User.objects.pending().filter(email=email).update(
         is_active=True, registration_pending=False
     )
-    return User.objects.filter(email=email, is_active=True).first()
+    cancelled = (
+        User.objects.leaving()
+        .filter(email=email)
+        .update(is_active=True, deletion_requested_at=None)
+    )
+    return User.objects.filter(email=email, is_active=True).first(), bool(cancelled)
 
 
 def _email_change_purpose(user):
@@ -67,6 +76,36 @@ def send_email_change_code(user, new_email):
         purpose=_email_change_purpose(user),
         email_label="de changement d'email",
     )
+
+
+def _phone_change_purpose(user, new_phone):
+    # Propre au numéro demandé : le code ne peut pas en confirmer un autre.
+    return f"phone_change:{user.pk}:{new_phone}"
+
+
+def send_phone_change_code(user, new_phone):
+    """
+    Envoie le code à l'email du membre (R-51). Avec les SMS, il faudra aussi un code sur le
+    nouveau numéro (décision 5) : en attendant, il est déclaré, comme à l'inscription.
+    """
+    OTPService.generate_otp(
+        user.email,
+        channel="email",
+        purpose=_phone_change_purpose(user, new_phone),
+        email_label=f"pour enregistrer le numéro {new_phone.as_international}",
+    )
+
+
+def change_phone(user, new_phone, code):
+    """Remplace le numéro de téléphone. Les comptes de paiement ne changent pas."""
+    purpose = _phone_change_purpose(user, new_phone)
+    if not OTPService.verify_otp(user.email, code, purpose=purpose):
+        return False
+    with transaction.atomic():
+        delete_pending(User.objects.pending().filter(phone_number=new_phone))
+        user.phone_number = new_phone
+        user.save(update_fields=["phone_number"])
+    return True
 
 
 def change_email(user, new_email, code):

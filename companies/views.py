@@ -34,6 +34,6 @@ class MyCompanyProfileView(APIView):
 
 
 class CompanyProfilePublicView(RetrieveAPIView):
-    queryset = CompanyProfile.objects.all()
+    queryset = CompanyProfile.objects.filter(owner__is_active=True)
     serializer_class = CompanyProfilePublicSerializer
     permission_classes = [permissions.AllowAny]

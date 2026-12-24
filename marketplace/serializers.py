@@ -157,7 +157,7 @@ class OfferSerializer(serializers.ModelSerializer):
         extra_kwargs = {"quantity": {"min_value": 1}}
 
     def validate_listing(self, value):
-        if value.status != "active":
+        if value.status != "active" or not value.seller.is_active:
             raise serializers.ValidationError("Cette annonce n'est plus disponible.")
         return value
 

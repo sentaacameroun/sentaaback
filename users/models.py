@@ -20,6 +20,10 @@ class CustomUserManager(BaseUserManager):
         """Inscriptions dont l'email n'a pas encore été vérifié."""
         return self.filter(is_active=False, registration_pending=True)
 
+    def leaving(self):
+        """Suppression demandée, encore annulable en se reconnectant."""
+        return self.filter(is_active=False, deletion_requested_at__isnull=False)
+
     def create_user(self, phone_number, password=None, **extra_fields):
         if not phone_number:
             raise ValueError("Le numéro de téléphone est requis")
@@ -46,6 +50,11 @@ class User(AbstractBaseUser, PermissionsMixin):
     # première s'active avec un code (users/services/accounts.py).
     registration_pending = models.BooleanField(
         "inscription à vérifier", default=False, editable=False
+    )
+    # Suppression demandée par le membre (users/services/deletion.py). De même, le distingue
+    # d'un compte désactivé par le staff : lui seul se réactive en se reconnectant.
+    deletion_requested_at = models.DateTimeField(
+        "suppression demandée le", null=True, blank=True, editable=False
     )
     is_staff = models.BooleanField(default=False)
     date_joined = models.DateTimeField(auto_now_add=True)

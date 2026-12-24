@@ -64,7 +64,7 @@ class ContactableListingField(serializers.PrimaryKeyRelatedField):
     def get_queryset(self):
         user = self.context["request"].user
         return Listing.objects.filter(
-            Q(status="active")
+            Listing.ON_SALE
             | Q(pk__in=Order.objects.filter(buyer=user).values("listing"))
             | Q(pk__in=Conversation.objects.filter(participants=user).values("listing"))
         )

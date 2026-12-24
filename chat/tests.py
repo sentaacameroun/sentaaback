@@ -7,12 +7,12 @@ from django.test import TransactionTestCase
 from django.urls import re_path
 from rest_framework.test import APIClient
 from rest_framework.test import APITestCase
-from rest_framework_simplejwt.tokens import RefreshToken
 
 from chat.consumers import ChatConsumer
-from chat.middleware import JWTAuthMiddleware
+from chat.middleware import TicketAuthMiddleware
 from chat.models import Conversation
 from chat.models import Message
+from chat.tickets import issue_ticket
 from marketplace.models import Category
 from marketplace.models import Listing
 from users.models import User
@@ -104,17 +104,16 @@ class ChatWebsocketTests(TransactionTestCase):
                 ),
             ]
         )
-        return JWTAuthMiddleware(router)
+        return TicketAuthMiddleware(router)
 
-    # Convertit la génération de token en fonction asynchrone compatible ORM
     @database_sync_to_async
-    def _get_token_async(self, user):
-        return str(RefreshToken.for_user(user).access_token)
+    def _ticket(self, user):
+        return issue_ticket(user)
 
     async def test_participant_can_connect_and_exchange_messages(self):
-        token = await self._get_token_async(self.buyer)
+        ticket = await self._ticket(self.buyer)
         communicator = WebsocketCommunicator(
-            self._app(), f"/ws/chat/{self.conversation.id}/?token={token}"
+            self._app(), f"/ws/chat/{self.conversation.id}/?ticket={ticket}"
         )
         connected, _ = await communicator.connect()
         self.assertTrue(connected)
@@ -125,7 +124,7 @@ class ChatWebsocketTests(TransactionTestCase):
 
         await communicator.disconnect()
 
-    async def test_connection_rejected_without_token(self):
+    async def test_connection_rejected_without_ticket(self):
         communicator = WebsocketCommunicator(
             self._app(), f"/ws/chat/{self.conversation.id}/"
         )
@@ -134,9 +133,9 @@ class ChatWebsocketTests(TransactionTestCase):
 
     async def test_connection_rejected_for_non_participant(self):
         # Ajout du 'await' pour appeler la méthode asynchrone
-        token = await self._get_token_async(self.stranger)
+        ticket = await self._ticket(self.stranger)
         communicator = WebsocketCommunicator(
-            self._app(), f"/ws/chat/{self.conversation.id}/?token={token}"
+            self._app(), f"/ws/chat/{self.conversation.id}/?ticket={ticket}"
         )
         connected, _ = await communicator.connect()
         self.assertFalse(connected)
@@ -145,9 +144,9 @@ class ChatWebsocketTests(TransactionTestCase):
     async def test_new_message_notifies_other_participant_only(self, mock_delay):
         # BE-PUSH-2 : le destinataire (hors auteur) est notifié, jamais avec le contenu du
         # message (voir .claude/rules/push-notifications.md).
-        token = await self._get_token_async(self.buyer)
+        ticket = await self._ticket(self.buyer)
         communicator = WebsocketCommunicator(
-            self._app(), f"/ws/chat/{self.conversation.id}/?token={token}"
+            self._app(), f"/ws/chat/{self.conversation.id}/?ticket={ticket}"
         )
         await communicator.connect()
 
@@ -170,9 +169,9 @@ class ChatWebsocketTests(TransactionTestCase):
         )
         await database_sync_to_async(self.conversation.participants.add)(third)
 
-        token = await self._get_token_async(self.buyer)
+        ticket = await self._ticket(self.buyer)
         communicator = WebsocketCommunicator(
-            self._app(), f"/ws/chat/{self.conversation.id}/?token={token}"
+            self._app(), f"/ws/chat/{self.conversation.id}/?ticket={ticket}"
         )
         await communicator.connect()
 

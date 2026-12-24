@@ -1028,7 +1028,42 @@ ici.
       c'est désormais la limite la plus basse pour les abonnés mobiles.
   - [ ] Lot 2 — connexion avec Google. Il faut les identifiants client Google (Android, iOS,
     web).
-  - [ ] Lot 3 — changement de numéro, suppression de compte, WebSocket (R-51, R-52, R-53).
+  - [ ] Lot 3 — R-51, R-52, R-53 (branche `feat/spec-05-lot3-account`, après
+    `feat/spec-02-payout-email-code`).
+    - [x] Code (2026-12-24). `DEBUG=False pytest` : 623 passed, dont 25 nouveaux (23 des
+      24 premiers échouaient avant correctif, et le test de simultanéité échoue sans le
+      verrou) ; `ruff` et `black` propres. Mêmes réserves que le lot 1 (faux Redis, canal
+      WebSocket en mémoire). Migrations jouées depuis zéro, puis en retour arrière.
+      - Numéro (R-51) : code envoyé à l'email du membre, propre au numéro demandé. Compte de
+        paiement inchangé. Quand les SMS seront là, ajouter le code sur le nouveau numéro
+        (décision 5).
+      - Suppression (R-52) : compte désactivé et sessions fermées tout de suite, email de
+        confirmation, annulée en se reconnectant (migration `users/0011`). Refusée (409) si une
+        commande, une livraison ou un paiement est en cours ; un reversement échoué compte,
+        puisque l'argent est encore dû.
+      - Annonces et offres d'emploi d'un membre inactif : **masquées et non commandables** au
+        lieu d'être archivées, pour revenir telles quelles s'il annule. L'archivage se fera à
+        l'effacement (SPEC-06 lot 2).
+      - Trou fermé au passage : les annonces d'un compte désactivé par le staff restaient en
+        vente. Le désactiver ferme maintenant aussi ses sessions et ses WebSockets.
+      - WebSocket (R-53) : ticket à usage unique de 30 s ; membre inactif refusé, connexion
+        ouverte coupée. nginx ne journalise plus les paramètres d'URL de `/ws/`.
+    - Fichiers hors de la liste de la spec, nécessaires : `common/websocket.py`, et la règle
+      « membre actif » dans `marketplace/`, `jobs/`, `companies/`, `logistics/`,
+      `notifications/tasks.py`.
+    - **Changements de contrat pour l'app Flutter** :
+      - WebSocket : `POST /api/ws-ticket/` puis `/ws/...?ticket=<ticket>`, un nouveau ticket à
+        chaque connexion. `?token=<jeton>` n'est **plus accepté**. Code de fermeture 4001 :
+        session terminée, ne pas se reconnecter en boucle.
+      - `POST /api/me/phone/change/` `{phone_number}` puis `POST /api/me/phone/confirm/`
+        `{phone_number, otp_code}` ; le code arrive par email.
+      - `POST /api/me/delete/` : 200 avec `deletion_date`, ou 409 avec `orders`, `deliveries` et
+        `payouts`. `otp-verify` renvoie `deletion_cancelled`.
+    - [ ] Avant le merge : écrans Flutter (chat et suivi compris) passés aux tickets.
+    - [ ] Avant le merge : `nginx -t` sur le VPS (configuration modifiée, non testée ici).
+    - [ ] Avant la publication sur Google Play : page web publique expliquant la suppression
+      (il faut l'adresse de contact du support), et effacement réel après 30 jours, à coder dans
+      **SPEC-06 lot 2**. Jusque-là, un compte supprimé reste seulement désactivé.
   - Comptes de paiement : vérifiés par email en attendant les SMS (voir SPEC-02, décision 1).
   - Relevé pendant le lot 1, hors scope :
     - N'importe qui peut bloquer 30 min la connexion d'un email en entrant 5 codes faux

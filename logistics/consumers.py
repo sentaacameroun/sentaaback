@@ -1,11 +1,11 @@
 from channels.db import database_sync_to_async
-from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from django.db.models import Q
 
+from common.websocket import MemberConsumer
 from logistics.models import Delivery
 
 
-class DeliveryTrackingConsumer(AsyncJsonWebsocketConsumer):
+class DeliveryTrackingConsumer(MemberConsumer):
     async def connect(self):
         self.delivery_id = self.scope["url_route"]["kwargs"]["delivery_id"]
         user = self.scope["user"]
@@ -18,13 +18,7 @@ class DeliveryTrackingConsumer(AsyncJsonWebsocketConsumer):
             await self.close(code=4003)
             return
 
-        self.group_name = f"delivery_{self.delivery_id}"
-        await self.channel_layer.group_add(self.group_name, self.channel_name)
-        await self.accept()
-
-    async def disconnect(self, close_code):
-        if hasattr(self, "group_name"):
-            await self.channel_layer.group_discard(self.group_name, self.channel_name)
+        await self.accept_in_group(f"delivery_{self.delivery_id}")
 
     async def location_update(self, event):
         await self.send_json(event["location"])
@@ -37,20 +31,14 @@ class DeliveryTrackingConsumer(AsyncJsonWebsocketConsumer):
         ).exists()
 
 
-class CourierDispatchConsumer(AsyncJsonWebsocketConsumer):
+class CourierDispatchConsumer(MemberConsumer):
     async def connect(self):
         user = self.scope["user"]
         if not user or not user.is_authenticated or not user.is_courier:
             await self.close(code=4003)
             return
 
-        self.group_name = f"courier_{user.id}"
-        await self.channel_layer.group_add(self.group_name, self.channel_name)
-        await self.accept()
-
-    async def disconnect(self, close_code):
-        if hasattr(self, "group_name"):
-            await self.channel_layer.group_discard(self.group_name, self.channel_name)
+        await self.accept_in_group(f"courier_{user.id}")
 
     async def delivery_available(self, event):
         await self.send_json(event["delivery"])

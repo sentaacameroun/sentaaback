@@ -26,7 +26,8 @@ def lock_listing(listing_id):
 
 def take_units(listing, quantity):
     """Retire `quantity` unités d'une annonce déjà verrouillée (`lock_listing`)."""
-    available = listing.quantity if listing.status == "active" else 0
+    on_sale = listing.status == "active" and listing.seller.is_active
+    available = listing.quantity if on_sale else 0
     if quantity > available:
         raise OutOfStock(available)
     listing.quantity -= quantity

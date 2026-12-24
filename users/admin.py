@@ -23,6 +23,7 @@ from users.forms import SentaaUserChangeForm
 from users.forms import SentaaUserCreationForm
 from users.models import PayoutAccount
 from users.models import User
+from users.services.sessions import close_sessions
 
 
 @admin.register(User)
@@ -67,6 +68,7 @@ class CustomUserAdmin(UserAdmin, SentaaModelAdmin):
         "is_staff",
         "is_active",
         "registration_pending",
+        ("deletion_requested_at", admin.EmptyFieldListFilter),
         "newsletter_opt_in",
     )
 
@@ -76,6 +78,7 @@ class CustomUserAdmin(UserAdmin, SentaaModelAdmin):
         "last_login",
         "courier_id_document_preview",
         "registration_pending",
+        "deletion_requested_at",
     )
     fieldsets = (
         (None, {"fields": ("phone_number", "password")}),
@@ -94,6 +97,7 @@ class CustomUserAdmin(UserAdmin, SentaaModelAdmin):
                     "courier_id_document_preview",
                     "is_active",
                     "registration_pending",
+                    "deletion_requested_at",
                     "is_staff",
                     "is_superuser",
                 ),
@@ -126,6 +130,17 @@ class CustomUserAdmin(UserAdmin, SentaaModelAdmin):
             # Un staff n'approuve pas sa propre candidature de coursier (SPEC-04, R-44).
             readonly += ("is_courier", "courier_application_status")
         return readonly
+
+    def save_model(self, request, obj, form, change):
+        activation_changed = change and "is_active" in form.changed_data
+        if activation_changed:
+            # La décision du staff remplace l'inscription à vérifier ou la suppression
+            # demandée, sinon le membre pourrait se réactiver seul.
+            obj.registration_pending = False
+            obj.deletion_requested_at = None
+        super().save_model(request, obj, form, change)
+        if activation_changed and not obj.is_active:
+            close_sessions(obj.pk)
 
     def has_change_permission(self, request, obj=None):
         # Un staff peut toujours modifier sa propre fiche (hors droits d'accès).

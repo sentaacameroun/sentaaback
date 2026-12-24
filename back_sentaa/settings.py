@@ -298,6 +298,7 @@ REST_FRAMEWORK = {
         "otp": "5/min",
         "delivery_confirmation": "5/min",
         "payout_account_code": "10/hour",
+        "ws_ticket": "60/min",
     },
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
@@ -544,6 +545,8 @@ OTP_MAX_ATTEMPTS = int(os.getenv("OTP_MAX_ATTEMPTS", "5"))
 OTP_BLOCK_MINUTES = int(os.getenv("OTP_BLOCK_MINUTES", "30"))
 # Une inscription dont l'email n'est pas vérifié est supprimée après ce délai.
 REGISTRATION_PENDING_HOURS = int(os.getenv("REGISTRATION_PENDING_HOURS", "24"))
+# Suppression de compte : jours pendant lesquels le membre peut annuler en se reconnectant.
+ACCOUNT_DELETION_DAYS = int(os.getenv("ACCOUNT_DELETION_DAYS", "30"))
 # Indicatifs acceptés à l'inscription, séparés par des virgules (Cameroun seul pour l'instant).
 REGISTRATION_COUNTRY_CODES = [
     int(code) for code in os.getenv("REGISTRATION_COUNTRY_CODES", "237").split(",")

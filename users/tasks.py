@@ -24,3 +24,13 @@ def send_email_changed_alert(old_email):
         context={},
         to=old_email,
     )
+
+
+@shared_task
+def send_account_deletion_notice(email, deletion_date):
+    send_templated_email(
+        subject="Senta'a — Suppression de votre compte",
+        template_name="account_deletion.html",
+        context={"deletion_date": deletion_date},
+        to=email,
+    )

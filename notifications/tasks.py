@@ -137,6 +137,7 @@ def check_pending_job_applications():
     threshold = timezone.now() - timedelta(days=settings.APPLICATION_REMINDER_DAYS)
     job_offers = (
         JobOffer.objects.filter(
+            recruiter__is_active=True,
             applications__status="pending",
             applications__reminder_sent_at__isnull=True,
             applications__applied_at__lt=threshold,
@@ -188,12 +189,12 @@ def check_pending_job_applications():
 def send_weekly_newsletter():
     since = timezone.now() - timedelta(days=7)
     listings = list(
-        Listing.objects.filter(status="active", created_at__gte=since).order_by(
+        Listing.objects.filter(Listing.ON_SALE, created_at__gte=since).order_by(
             "-created_at"
         )[:10]
     )
     job_offers = list(
-        JobOffer.objects.filter(is_active=True, created_at__gte=since).order_by(
+        JobOffer.objects.filter(JobOffer.PUBLISHED, created_at__gte=since).order_by(
             "-created_at"
         )[:10]
     )
