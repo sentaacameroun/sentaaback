@@ -195,6 +195,11 @@ CELERY_BEAT_SCHEDULE = {
         "task": "notifications.tasks.send_weekly_newsletter",
         "schedule": crontab(hour=7, minute=0, day_of_week=1),  # lundi matin, ~8h WAT
     },
+    # Inscriptions jamais vérifiées (SPEC-05).
+    "purge-unverified-accounts": {
+        "task": "users.tasks.purge_unverified_accounts",
+        "schedule": crontab(minute=15),
+    },
     # Filet des reversements (SPEC-02) : les transferts sont asynchrones et sans webhook de
     # statut. Chaque reversement porte sa propre échéance (`Payout.next_attempt_at`).
     "reconcile-pending-payouts": {
@@ -268,6 +273,10 @@ AXES_FAILURE_LIMIT = int(os.getenv("AXES_FAILURE_LIMIT", "5"))
 AXES_COOLOFF_TIME = int(os.getenv("AXES_COOLOFF_TIME", "1"))  # heures
 
 REST_FRAMEWORK = {
+    # Nombre de nginx devant Django (gateway puis nginx interne) : l'adresse du client est lue
+    # à cette position de `X-Forwarded-For`. Sans ça, il suffit d'inventer un en-tête pour
+    # remettre les compteurs à zéro (SPEC-05, R-45).
+    "NUM_PROXIES": int(os.getenv("NUM_PROXIES", "2")),
     "DEFAULT_AUTHENTICATION_CLASSES": (
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ),
@@ -280,7 +289,11 @@ REST_FRAMEWORK = {
         "rest_framework.throttling.UserRateThrottle",
     ],
     "DEFAULT_THROTTLE_RATES": {
-        "anon": "100/day",
+        # Par adresse IP, partagée par beaucoup d'abonnés d'un même opérateur mobile (R-46) :
+        # plafonds larges, contre l'abus de masse. Les limites fines des codes portent sur le
+        # destinataire (OTP_*).
+        "anon": os.getenv("THROTTLE_ANON", "1000/hour"),
+        "auth": os.getenv("THROTTLE_AUTH", "30/min"),
         "user": "1000/day",
         "otp": "5/min",
         "delivery_confirmation": "5/min",
@@ -521,6 +534,20 @@ NOTCHPAY_WEBHOOK_HASH = os.getenv("NOTCHPAY_WEBHOOK_HASH", "")
 # "log" : les écarts sont seulement loggés, la commande est créditée comme avant. À utiliser
 # le temps de vérifier les noms de champs d'un fournisseur (ex. réactivation de KPay).
 COLLECT_AMOUNT_CHECK = os.getenv("COLLECT_AMOUNT_CHECK", "enforce").lower()
+
+# Codes à usage unique (users/services/otpservice.py) — SPEC-05, décision 4. Par
+# destinataire : envois par fenêtre et par jour, essais par code, durée du blocage.
+OTP_SENDS_PER_WINDOW = int(os.getenv("OTP_SENDS_PER_WINDOW", "3"))
+OTP_SEND_WINDOW_MINUTES = int(os.getenv("OTP_SEND_WINDOW_MINUTES", "15"))
+OTP_SENDS_PER_DAY = int(os.getenv("OTP_SENDS_PER_DAY", "10"))
+OTP_MAX_ATTEMPTS = int(os.getenv("OTP_MAX_ATTEMPTS", "5"))
+OTP_BLOCK_MINUTES = int(os.getenv("OTP_BLOCK_MINUTES", "30"))
+# Une inscription dont l'email n'est pas vérifié est supprimée après ce délai.
+REGISTRATION_PENDING_HOURS = int(os.getenv("REGISTRATION_PENDING_HOURS", "24"))
+# Indicatifs acceptés à l'inscription, séparés par des virgules (Cameroun seul pour l'instant).
+REGISTRATION_COUNTRY_CODES = [
+    int(code) for code in os.getenv("REGISTRATION_COUNTRY_CODES", "237").split(",")
+]
 
 # SMS OTP : "console" (défaut, log local, pas d'appel réseau — dev/tests) ou "twilio" (prod)
 SMS_BACKEND = os.getenv("SMS_BACKEND", "console")

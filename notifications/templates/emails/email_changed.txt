@@ -1,0 +1,7 @@
+{% extends "emails/base_email.txt" %}
+{% block content %}Bonjour,
+
+L'adresse email de votre compte Senta'a vient d'être remplacée. Vos prochains codes de
+connexion seront envoyés à la nouvelle adresse.
+
+Si vous n'êtes pas à l'origine de ce changement, contactez le support tout de suite.{% endblock %}

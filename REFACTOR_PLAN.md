@@ -470,8 +470,10 @@ Constats faits pendant la refonte (antérieurs à celle-ci) :
 
 ### Ouvert — durcissement
 - [x] `Listing.seller` modifiable dans l'admin (SPEC-04 lot 2).
-- [ ] Téléphone / mot de passe d'un membre modifiables avec `change_user` : permet de se
-      connecter à sa place, puis d'ajouter un compte de paiement (à traiter avec SPEC-05).
+- [x] Téléphone / mot de passe d'un membre modifiables avec `change_user` : permet de se
+      connecter à sa place, puis d'ajouter un compte de paiement. Email (qui ouvre désormais
+      le compte) et téléphone demandent `change_identity` (SPEC-05 lot 1) ; le mot de passe ne
+      sert qu'à l'admin, dont les comptes sont réservés au superutilisateur.
 - [x] `auth.change_group` permet de s'accorder des permissions ; la fiche d'un jeton affiche
       le refresh token en clair. Réserver Groupes et Jetons au superutilisateur.
 - [x] Un staff avec `change_user` peut encore cocher `is_courier` sur sa propre fiche
@@ -953,6 +955,76 @@ ici.
     - Supprimer une offre d'emploi supprime encore ses candidatures en cascade, et un candidat
       refusé peut retirer sa candidature puis repostuler.
 - [ ] SPEC-05 — Authentification et compte (P1)
+  - Décisions tranchées par le développeur (2026-12-24) :
+    - Décision 1 (canal, R-55) et 2 (inscription, R-49) : **email uniquement**. Pas de budget
+      SMS décidé par la direction : Twilio reste dans le code, non branché. Le numéro est
+      **déclaré, non vérifié** ; il sera vérifié quand le budget existera. Prévoir la
+      **connexion avec Google**.
+    - Décision 3 (R-50) : email **obligatoire** et vérifié à l'inscription.
+    - Décision 4 (R-47, R-48) : 3 envois / 15 min, 10 / jour ; 5 essais par code, puis
+      blocage 30 min. Réglable par l'environnement.
+    - Pays : **Cameroun seul** (+237), extensible par `REGISTRATION_COUNTRY_CODES`.
+    - Décision 5 (R-51) : code sur le nouveau numéro **et** sur l'ancien ou l'email vérifié ;
+      sinon le support contrôle l'identité et corrige dans l'admin. Compte de paiement jamais
+      modifié. Sans SMS : confirmation par email seulement.
+    - Décision 6 (R-52) : suppression après **30 jours**, compte désactivé tout de suite, se
+      reconnecter annule. Refusée si une commande ou un reversement est en cours. Annonces
+      archivées, sessions fermées, messages sous « Utilisateur supprimé », historique
+      financier intact. L'effacement lui-même : SPEC-06 lot 2.
+  - Ces décisions remplacent deux critères de la spec : « preuve de possession du numéro »
+    devient « de l'email », et l'inscription sans email répond 400 au lieu de 201.
+  - Découpage : lot 1 (connexion par email et limites), lot 2 (Google), lot 3 (numéro,
+    suppression de compte, WebSocket).
+  - [ ] Lot 1 — R-45 à R-50, R-54, R-55 (branche `feat/spec-05-lot1-email-auth`).
+    - [x] Code (2026-12-24). `DEBUG=False pytest` : 593 passed, dont 34 nouveaux (27 échouaient avant
+      correctif) ; `ruff` et `black` propres. Exécuté sous Windows avec un faux Redis et un
+      hachage de mot de passe rapide : la CI reste la référence. Migrations jouées depuis zéro,
+      puis en retour arrière.
+      - Codes (R-47, R-48) : limites par destinataire, tous usages confondus pour les envois ;
+        empreinte du code et non le code dans Redis ; usage unique ; 429 avec `Retry-After`.
+        S'applique aussi aux comptes de paiement. Même réponse que le compte existe ou non.
+      - Inscription (R-49, R-50) : compte inactif (`registration_pending`, migration
+        `users/0009`) jusqu'au premier code juste ; purge horaire après 24 h. Non vérifié, il
+        ne réserve ni email ni numéro. Un compte désactivé par le staff ne se réactive pas.
+        Numéro déjà pris : 400 (c'était une erreur 500).
+      - Adresse du client (R-45, R-46) : `NUM_PROXIES = 2`. Les abonnés d'un même opérateur
+        partagent alors vraiment un compteur : `anon` passe de 100/jour à 1000/heure, et les
+        routes de connexion à 30/min par adresse.
+      - Changement d'email (R-54) : code sur la nouvelle adresse, alerte à l'ancienne.
+      - Emails en minuscules, comptes existants compris. Deux comptes qui ne différaient que
+        par la casse sont laissés tels quels et listés par la migration.
+    - **Changements de contrat pour l'app Flutter** :
+      - `POST /api/otp-request/` et `/otp-verify/` : `email` obligatoire, `phone_number` ignoré.
+      - `POST /api/register/` : `email` obligatoire, numéro en +237 ; le compte ne sert
+        qu'après `otp-verify`.
+      - `otp-verify` répond 400 au lieu de 404 si aucun compte ne correspond.
+      - `PATCH /api/me/` ignore `email` : `POST /api/me/email/change/` `{email}` puis
+        `POST /api/me/email/confirm/` `{email, otp_code}`.
+      - 429 à afficher avec le délai `Retry-After` sur toutes ces routes.
+    - [ ] Avant le merge : `EMAIL_HOST` et `EMAIL_*` renseignés en staging, sinon plus
+      personne ne se connecte (avertissement `users.W001` au démarrage).
+    - [ ] Avant le merge : écrans de connexion et d'inscription Flutter passés à l'email.
+    - [ ] Après le déploiement sur staging : donner un email aux comptes qui n'en ont pas
+      (`User.objects.filter(email__isnull=True)`), sinon ils ne peuvent plus se connecter.
+    - [ ] Après le déploiement sur staging : comparer l'adresse vue par Django à l'adresse
+      réelle (`NUM_PROXIES`), puis mesurer le nombre d'utilisateurs par adresse. La zone nginx
+      `auth_zone` (10 requêtes/min par adresse, `token/refresh` compris) n'a pas été touchée :
+      c'est désormais la limite la plus basse pour les abonnés mobiles.
+  - [ ] Lot 2 — connexion avec Google. Il faut les identifiants client Google (Android, iOS,
+    web).
+  - [ ] Lot 3 — changement de numéro, suppression de compte, WebSocket (R-51, R-52, R-53).
+  - **Ouvert, bloque les reversements** : un compte de paiement se vérifie par SMS (décision 1
+    de SPEC-02). Sans budget SMS, aucun vendeur ni livreur ne peut en activer un, donc être
+    payé. Décision produit à prendre.
+  - Relevé pendant le lot 1, hors scope :
+    - N'importe qui peut bloquer 30 min la connexion d'un email en entrant 5 codes faux
+      (conséquence de la décision 4). La connexion Google offrira une autre entrée.
+    - Un numéro non vérifié peut être celui d'un autre : son titulaire ne peut alors plus
+      s'inscrire avec. Le support corrige dans l'admin (`change_identity`).
+    - `SMS_BACKEND=console` écrit les codes des comptes de paiement dans les logs, y compris
+      hors DEBUG.
+    - django-axes bloque par adresse IP et n'est pas réglé pour les proxys : à vérifier, un
+      blocage de l'admin pourrait toucher tout le monde.
 - [ ] SPEC-06 — Données personnelles et conformité (P0 lot 1 : CV publics)
   - Décision 1 (stockage des CV, R-56), tranchée par le développeur (2026-12-08) : **bucket
     privé compatible S3 + URL signée de 5 min** renvoyée par

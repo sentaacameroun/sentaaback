@@ -61,13 +61,9 @@ class PayoutAccountTests(APITestCase):
         self.assertEqual(sms.call_args.args[0], NUMBER)
 
     def test_login_and_account_codes_are_not_interchangeable(self):
-        # Le numéro déclaré est aussi le numéro de connexion d'un autre membre.
+        # Le numéro déclaré est aussi le numéro de téléphone d'un autre membre.
         data = self.add(msisdn=str(self.other.phone_number))
-        login = self.client.post(
-            "/api/otp-verify/",
-            {"phone_number": str(self.other.phone_number), "otp_code": "123456"},
-        )
-        self.assertEqual(login.status_code, 400)
+        self.assertFalse(OTPService.verify_otp(str(self.other.phone_number), "123456"))
 
         with patch("users.services.otpservice.secrets.randbelow", return_value=654321):
             OTPService.generate_otp(str(self.other.phone_number))
@@ -140,12 +136,32 @@ class PayoutAccountTests(APITestCase):
         self.assertEqual(self.client.delete(url).status_code, 405)
 
     def test_sms_quota(self):
+        # Par membre, même en changeant de numéro à chaque envoi.
         codes = [
-            self.client.post(URL, {"operator": "mtn", "msisdn": NUMBER}).status_code
-            for _ in range(11)
+            self.client.post(
+                URL, {"operator": "mtn", "msisdn": f"+2376700000{i:02d}"}
+            ).status_code
+            for i in range(11)
         ]
         self.assertEqual(codes[-1], 429)
         self.assertNotIn(429, codes[:10])
+
+    def test_sms_quota_per_number(self):
+        # Par numéro, même en changeant de compte (SPEC-05, R-47).
+        for _ in range(3):
+            self.client.post(URL, {"operator": "mtn", "msisdn": NUMBER})
+        self.client.force_authenticate(self.other)
+        response = self.client.post(URL, {"operator": "mtn", "msisdn": NUMBER})
+        self.assertEqual(response.status_code, 429)
+
+    def test_guessing_the_code_blocks_the_verification(self):
+        data = self.add()
+        # Le plafond par minute s'ajoute à celui des essais : écarté ici pour isoler le second.
+        with patch("users.views.ScopedRateThrottle.allow_request", return_value=True):
+            for _ in range(5):
+                self.assertEqual(self.verify(data["id"], "000000").status_code, 400)
+            self.assertEqual(self.verify(data["id"]).status_code, 429)
+        self.assertFalse(PayoutAccount.objects.get().is_default)
 
     def test_database_allows_one_active_verified_account(self):
         with self.assertRaises(IntegrityError), transaction.atomic():

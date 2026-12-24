@@ -3,6 +3,7 @@ import logging
 from cloudinary.exceptions import Error as CloudinaryError
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError
 from django.db import transaction
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
@@ -21,14 +22,19 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from common.images.validators import ImageFileValidator
 from users.models import PayoutAccount
 from users.permissions import IsPayoutAccountOwner
+from users.serializers import EmailChangeConfirmSerializer
+from users.serializers import EmailChangeSerializer
 from users.serializers import OTPRequestSerializer
 from users.serializers import OTPVerifySerializer
 from users.serializers import PayoutAccountSerializer
 from users.serializers import PayoutAccountVerifySerializer
 from users.serializers import RegisterSerializer
 from users.serializers import UserSerializer
+from users.services.accounts import change_email
+from users.services.accounts import log_in
+from users.services.accounts import send_email_change_code
+from users.services.accounts import send_login_code
 from users.services.otpservice import OTPSendError
-from users.services.otpservice import OTPService
 from users.services.payoutaccounts import AccountNotVerified
 from users.services.payoutaccounts import activate_account
 from users.services.payoutaccounts import send_verification_code
@@ -44,133 +50,106 @@ logger = logging.getLogger(__name__)
 _validate_courier_document = ImageFileValidator(max_bytes=5 * 1024 * 1024)
 
 
-class RegisterView(APIView):
+class CodeView(APIView):
+    """Vue qui envoie ou vérifie un code par email : plafond large par adresse IP, les
+    limites fines étant par destinataire (users/services/otpservice.py)."""
+
     permission_classes = [permissions.AllowAny]
     throttle_classes = [ScopedRateThrottle]
-    throttle_scope = "otp"
+    throttle_scope = "auth"
 
+
+_LIMITED = OpenApiResponse(
+    description="Trop d'envois ou d'essais : attendre `Retry-After` secondes"
+)
+_SEND_FAILED = OpenApiResponse(description="L'email n'a pas pu être envoyé")
+
+
+class RegisterView(CodeView):
     @extend_schema(
-        summary="Inscription d'un nouvel utilisateur",
+        summary="Inscription (compte inactif jusqu'à la vérification de l'email)",
         request=RegisterSerializer,
         responses={
             201: UserSerializer,
             400: OpenApiResponse(description="Erreur de validation"),
+            429: _LIMITED,
+            502: _SEND_FAILED,
         },
         tags=["Authentification"],
     )
     def post(self, request):
         serializer = RegisterSerializer(data=request.data)
-        if serializer.is_valid():
-            user = serializer.save()
-            try:
-                OTPService.generate_otp(str(user.email), channel="email")
-            except OTPSendError:
-                return Response(
-                    {
-                        "error": "Compte créé mais l'envoi du code OTP a échoué, réessayez."
-                    },
-                    status=502,
-                )
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
+        try:
+            send_login_code(user.email)
+        except OTPSendError:
             return Response(
-                {
-                    "message": "Utilisateur créé. Code OTP envoyé.",
-                    "user": UserSerializer(user).data,
-                },
-                status=status.HTTP_201_CREATED,
+                {"error": "Compte créé mais l'envoi du code OTP a échoué, réessayez."},
+                status=502,
             )
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        return Response(
+            {
+                "message": "Utilisateur créé. Code OTP envoyé.",
+                "user": UserSerializer(user).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
 
-@extend_schema(
-    summary="Vérification du code OTP pour l'inscription",
-    request=OTPRequestSerializer,
-    responses={
-        200: UserSerializer,
-        400: OpenApiResponse(description="Code invalide ou expiré"),
-        404: OpenApiResponse(description="Utilisateur non trouvé"),
-    },
-    tags=["Authentification"],
-)
-class LoginOTPRequestView(APIView):
-    permission_classes = [permissions.AllowAny]
-    throttle_classes = [ScopedRateThrottle]
-    throttle_scope = "otp"
-
+class LoginOTPRequestView(CodeView):
+    @extend_schema(
+        summary="Demander un code de connexion par email",
+        request=OTPRequestSerializer,
+        responses={
+            200: OpenApiResponse(description="Code envoyé si un compte correspond"),
+            429: _LIMITED,
+            502: _SEND_FAILED,
+        },
+        tags=["Authentification"],
+    )
     def post(self, request):
         serializer = OTPRequestSerializer(data=request.data)
-        if serializer.is_valid():
-            phone = serializer.validated_data.get("phone_number")
-            email = serializer.validated_data.get("email")
-
-            if phone:
-                identifier, channel, lookup = (
-                    str(phone),
-                    "sms",
-                    {"phone_number": str(phone)},
-                )
-            else:
-                identifier, channel, lookup = email, "email", {"email": email}
-
-            # Réponse identique que le compte existe ou non : empêche
-            # l'énumération de comptes (audit MINEUR #15). L'OTP n'est
-            # généré/envoyé que si un compte correspond, mais le client ne
-            # peut pas distinguer les deux cas depuis la réponse.
-            if User.objects.filter(**lookup).exists():
-                try:
-                    OTPService.generate_otp(identifier, channel=channel)
-                except OTPSendError:
-                    return Response(
-                        {"error": "Échec de l'envoi du code OTP, réessayez."},
-                        status=502,
-                    )
+        serializer.is_valid(raise_exception=True)
+        # Réponse identique que le compte existe ou non (audit MINEUR #15).
+        try:
+            send_login_code(serializer.validated_data["email"])
+        except OTPSendError:
             return Response(
-                {"message": "Si un compte correspond, un code OTP a été envoyé."}
+                {"error": "Échec de l'envoi du code OTP, réessayez."}, status=502
             )
-        return Response(serializer.errors, status=400)
+        return Response(
+            {"message": "Si un compte correspond, un code OTP a été envoyé."}
+        )
 
 
-@extend_schema(
-    summary="Vérification du code OTP pour la connexion",
-    request=OTPVerifySerializer,
-    responses={
-        200: UserSerializer,
-        400: OpenApiResponse(description="Code invalide ou expiré"),
-        404: OpenApiResponse(description="Utilisateur non trouvé"),
-    },
-    tags=["Authentification"],
-)
-class LoginOTPVerifyView(APIView):
-    permission_classes = [permissions.AllowAny]
-    throttle_classes = [ScopedRateThrottle]
-    throttle_scope = "otp"
-
+class LoginOTPVerifyView(CodeView):
+    @extend_schema(
+        summary="Se connecter avec le code reçu (active le compte la première fois)",
+        request=OTPVerifySerializer,
+        responses={
+            200: UserSerializer,
+            400: OpenApiResponse(description="Code invalide ou expiré"),
+            429: _LIMITED,
+        },
+        tags=["Authentification"],
+    )
     def post(self, request):
         serializer = OTPVerifySerializer(data=request.data)
-        if serializer.is_valid():
-            phone = serializer.validated_data.get("phone_number")
-            email = serializer.validated_data.get("email")
-            code = serializer.validated_data["otp_code"]
-
-            if phone:
-                identifier, lookup = str(phone), {"phone_number": str(phone)}
-            else:
-                identifier, lookup = email, {"email": email}
-
-            if OTPService.verify_otp(identifier, code):
-                try:
-                    user = User.objects.get(**lookup)
-                except User.DoesNotExist:
-                    return Response({"error": "Utilisateur non trouvé."}, status=404)
-                refresh = RefreshToken.for_user(user)
-                return Response(
-                    {
-                        "refresh": str(refresh),
-                        "access": str(refresh.access_token),
-                        "user": UserSerializer(user).data,
-                    }
-                )
+        serializer.is_valid(raise_exception=True)
+        user = log_in(
+            serializer.validated_data["email"], serializer.validated_data["otp_code"]
+        )
+        if user is None:
             return Response({"error": "Code invalide ou expiré."}, status=400)
-        return Response(serializer.errors, status=400)
+        refresh = RefreshToken.for_user(user)
+        return Response(
+            {
+                "refresh": str(refresh),
+                "access": str(refresh.access_token),
+                "user": UserSerializer(user).data,
+            }
+        )
 
 
 class LogoutView(APIView):
@@ -219,6 +198,58 @@ class MeView(APIView):
             user.location_updated_at = timezone.now()
             user.save(update_fields=["location_updated_at"])
         return Response(UserSerializer(user).data)
+
+
+class EmailChangeView(CodeView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    @extend_schema(
+        summary="Changer d'email : envoyer un code à la nouvelle adresse",
+        request=EmailChangeSerializer,
+        responses={
+            200: OpenApiResponse(description="Code envoyé"),
+            400: OpenApiResponse(description="Adresse invalide ou déjà utilisée"),
+            429: _LIMITED,
+            502: _SEND_FAILED,
+        },
+        tags=["Compte"],
+    )
+    def post(self, request):
+        serializer = EmailChangeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            send_email_change_code(request.user, serializer.validated_data["email"])
+        except OTPSendError:
+            return Response(
+                {"error": "Échec de l'envoi du code, réessayez."}, status=502
+            )
+        return Response({"message": "Code envoyé à la nouvelle adresse."})
+
+
+class EmailChangeConfirmView(CodeView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    @extend_schema(
+        summary="Changer d'email : confirmer avec le code reçu",
+        request=EmailChangeConfirmSerializer,
+        responses={
+            200: UserSerializer,
+            400: OpenApiResponse(description="Code invalide ou adresse déjà utilisée"),
+            429: _LIMITED,
+        },
+        tags=["Compte"],
+    )
+    def post(self, request):
+        serializer = EmailChangeConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        try:
+            changed = change_email(request.user, data["email"], data["otp_code"])
+        except IntegrityError:  # adresse prise entre la validation et l'écriture
+            return Response({"email": ["Cet email est déjà utilisé."]}, status=400)
+        if not changed:
+            return Response({"error": "Code invalide ou expiré."}, status=400)
+        return Response(UserSerializer(request.user).data)
 
 
 class ApplyCourierView(APIView):

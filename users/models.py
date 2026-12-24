@@ -16,6 +16,10 @@ def courier_document_public_id(instance):
 
 
 class CustomUserManager(BaseUserManager):
+    def pending(self):
+        """Inscriptions dont l'email n'a pas encore été vérifié."""
+        return self.filter(is_active=False, registration_pending=True)
+
     def create_user(self, phone_number, password=None, **extra_fields):
         if not phone_number:
             raise ValueError("Le numéro de téléphone est requis")
@@ -38,6 +42,11 @@ class User(AbstractBaseUser, PermissionsMixin):
     email = models.EmailField(blank=True, null=True, unique=True)
     newsletter_opt_in = models.BooleanField(default=True)
     is_active = models.BooleanField(default=True)
+    # Distingue une inscription à vérifier d'un compte désactivé par le staff : seule la
+    # première s'active avec un code (users/services/accounts.py).
+    registration_pending = models.BooleanField(
+        "inscription à vérifier", default=False, editable=False
+    )
     is_staff = models.BooleanField(default=False)
     date_joined = models.DateTimeField(auto_now_add=True)
 
@@ -101,6 +110,21 @@ class User(AbstractBaseUser, PermissionsMixin):
     class Meta:
         verbose_name = "Utilisateur"
         ordering = ["-date_joined"]
+        permissions = [
+            ("change_identity", "Peut corriger l'email ou le téléphone d'un membre")
+        ]
+
+    def _normalize_email(self):
+        # L'email ouvre le compte : « Awa@… » et « awa@… » sont la même adresse.
+        self.email = (self.email or "").strip().lower() or None
+
+    def clean(self):
+        super().clean()
+        self._normalize_email()
+
+    def save(self, *args, **kwargs):
+        self._normalize_email()
+        super().save(*args, **kwargs)
 
     def __str__(self):
         if self.first_name and self.last_name:

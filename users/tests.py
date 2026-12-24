@@ -21,7 +21,7 @@ User = get_user_model()
 
 class AuthTests(APITestCase):
     def setUp(self):
-        # Le throttle scope 'otp' (ScopedRateThrottle, 5/min) partage le cache entre méthodes
+        # Les limites d'envoi et le throttle `auth` partagent le cache entre méthodes
         # de test — sans ce clear, l'ordre d'exécution peut faire dépasser la limite et
         # renvoyer 429 sur des tests qui n'ont rien à voir avec le rate-limiting lui-même.
         cache.clear()
@@ -31,6 +31,7 @@ class AuthTests(APITestCase):
             "phone_number": "+237670000000",
             "first_name": "Test",
             "last_name": "User",
+            "email": "test.user@example.com",
             "password": "securepassword123",
         }
 
@@ -39,37 +40,11 @@ class AuthTests(APITestCase):
     @patch("users.services.otpservice.OTPService.generate_otp")
     def test_registration_success(self, mock_otp):
         """Vérifie la création d'utilisateur et l'appel de l'OTP"""
-        mock_otp.return_value = "123456"
         response = self.client.post(self.register_url, self.user_data)
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         self.assertTrue(User.objects.filter(phone_number="+237670000000").exists())
         mock_otp.assert_called_once()
-
-    def test_otp_verification_flow(self):
-        """Test complet du flux de connexion via OTP (Mocké en cache)"""
-        # 1. Créer l'utilisateur
-        # `username` n'existe pas sur notre modèle personnalisé
-        User.objects.create_user(
-            phone_number="+237680000000",
-            first_name="Verify User",
-            last_name="Test",
-            password="anothersecurepassword",
-        )
-
-        # 2. Simuler un code en cache (concept d'injection de dépendance)
-        from django.core.cache import cache
-
-        cache.set("otp_+237680000000", "654321", timeout=300)
-
-        # 3. Vérifier le code via l'API
-        verify_url = reverse("otp-verify")
-        response = self.client.post(
-            verify_url, {"phone_number": "+237680000000", "otp_code": "654321"}
-        )
-
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertIn("access", response.data)  # Le token JWT est présent
 
     @patch("users.services.otpservice.OTPEmailService.send_otp_email")
     def test_registration_returns_502_when_otp_send_fails(self, mock_send_otp_email):
@@ -165,19 +140,20 @@ class OTPEnumerationTests(APITestCase):
     d'un compte inexistant."""
 
     def setUp(self):
-        cache.clear()  # throttle scope 'otp' partagé (voir AuthTests.setUp).
-        # Préfixe mobile Cameroun valide (67…) : le PhoneNumberField du serializer
-        # valide le format en entrée, contrairement à create_user sur le modèle.
+        cache.clear()  # limites partagées (voir AuthTests.setUp).
         self.user = User.objects.create_user(
-            phone_number="+237670000055", first_name="Exist", last_name="User"
+            phone_number="+237670000055",
+            first_name="Exist",
+            last_name="User",
+            email="existe@example.com",
         )
 
-    def test_same_response_for_existing_and_missing_phone(self):
+    def test_same_response_for_existing_and_missing_email(self):
         existing = self.client.post(
-            reverse("otp-request"), {"phone_number": "+237670000055"}
+            reverse("otp-request"), {"email": "existe@example.com"}
         )
         missing = self.client.post(
-            reverse("otp-request"), {"phone_number": "+237670000066"}
+            reverse("otp-request"), {"email": "absent@example.com"}
         )
         self.assertEqual(existing.status_code, 200)
         self.assertEqual(missing.status_code, existing.status_code)
@@ -346,11 +322,11 @@ class ApplyCourierTests(APITestCase):
 
 
 class EmailLoginTests(APITestCase):
-    """SMS non finançable pour l'instant : l'email est le canal OTP pratique en attendant,
-    en plus du téléphone (pas à sa place) — même compte, deux façons de se connecter."""
+    """L'email est le seul canal de connexion tant que l'envoi de SMS n'est pas financé
+    (SPEC-05, décision 1)."""
 
     def setUp(self):
-        cache.clear()  # même raison que AuthTests.setUp : throttle scope 'otp' partagé.
+        cache.clear()  # limites partagées (voir AuthTests.setUp).
         self.user = User.objects.create_user(
             phone_number="+237611800000",
             first_name="Mail",
@@ -379,29 +355,8 @@ class EmailLoginTests(APITestCase):
             response.data["user"]["phone_number"], str(self.user.phone_number)
         )
 
-    def test_otp_request_rejects_when_neither_identifier_given(self):
+    def test_otp_request_requires_an_email(self):
         response = self.client.post(reverse("otp-request"), {})
-        self.assertEqual(response.status_code, 400)
-
-    def test_otp_request_rejects_when_both_identifiers_given(self):
-        response = self.client.post(
-            reverse("otp-request"),
-            {
-                "phone_number": str(self.user.phone_number),
-                "email": "mailuser@example.com",
-            },
-        )
-        self.assertEqual(response.status_code, 400)
-
-    def test_otp_verify_rejects_when_both_identifiers_given(self):
-        response = self.client.post(
-            reverse("otp-verify"),
-            {
-                "phone_number": str(self.user.phone_number),
-                "email": "mailuser@example.com",
-                "otp_code": "123456",
-            },
-        )
         self.assertEqual(response.status_code, 400)
 
     def test_duplicate_email_rejected_at_registration(self):
