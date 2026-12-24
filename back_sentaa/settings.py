@@ -297,7 +297,7 @@ REST_FRAMEWORK = {
         "user": "1000/day",
         "otp": "5/min",
         "delivery_confirmation": "5/min",
-        "payout_account_sms": "10/hour",
+        "payout_account_code": "10/hour",
     },
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 20,
@@ -548,6 +548,11 @@ REGISTRATION_PENDING_HOURS = int(os.getenv("REGISTRATION_PENDING_HOURS", "24"))
 REGISTRATION_COUNTRY_CODES = [
     int(code) for code in os.getenv("REGISTRATION_COUNTRY_CODES", "237").split(",")
 ]
+
+# Canal du code qui confirme un compte de paiement (users/services/payoutaccounts.py) :
+# "email" (défaut) tant qu'il n'y a pas de budget SMS, puis "sms", qui seul prouve que le
+# numéro est celui du bénéficiaire. Demande alors SMS_BACKEND=twilio.
+PAYOUT_ACCOUNT_CODE_CHANNEL = os.getenv("PAYOUT_ACCOUNT_CODE_CHANNEL", "email").lower()
 
 # SMS OTP : "console" (défaut, log local, pas d'appel réseau — dev/tests) ou "twilio" (prod)
 SMS_BACKEND = os.getenv("SMS_BACKEND", "console")

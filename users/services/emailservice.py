@@ -19,13 +19,16 @@ class OTPEmailService:
         # Le corps texte reste la source de vérité inchangée (extrait par regex dans les
         # tests de connexion par email, voir users/tests.py::EmailLoginTests) — seule une
         # alternative HTML (template partagé, voir notifications/emails.py) s'y ajoute.
-        text_body = f"Votre code {label} est : {otp}\n\nCe code expire dans 5 minutes."
+        text_body = (
+            f"Votre code {label} est : {otp}\n\n"
+            "Ce code expire dans 5 minutes. Ne le communiquez à personne."
+        )
         try:
             html_body = render_to_string(
                 "emails/otp.html", {**email_base_context(), "otp": otp, "label": label}
             )
             message = EmailMultiAlternatives(
-                subject=f"Votre code {label} Senta'a",
+                subject=f"Votre code Senta'a {label}",
                 body=text_body,
                 from_email=settings.DEFAULT_FROM_EMAIL,
                 to=[to_email],

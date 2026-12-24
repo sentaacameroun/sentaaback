@@ -193,10 +193,17 @@ class CustomUserAdmin(UserAdmin, SentaaModelAdmin):
 @admin.register(PayoutAccount)
 class PayoutAccountAdmin(SentaaModelAdmin):
     """Consultation seule : changer un compte ici détournerait des reversements. Seul le
-    titulaire le modifie, avec un code envoyé sur le nouveau numéro."""
+    titulaire le modifie, avec un code envoyé sur le numéro ou à son email."""
 
-    list_display = ("user", "operator", "msisdn", "verified_at", "is_default")
-    list_filter = ("operator", "is_default")
+    list_display = (
+        "user",
+        "operator",
+        "msisdn",
+        "verified_at",
+        "verified_by",
+        "is_default",
+    )
+    list_filter = ("operator", "is_default", "verified_by")
     search_fields = ("msisdn", "user__phone_number", "user__last_name")
 
     def has_add_permission(self, request):

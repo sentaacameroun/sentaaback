@@ -1,11 +1,11 @@
 {% extends "emails/base_email.html" %}
 
-{% block title %}Votre code {{ label }} — Senta'a{% endblock %}
-{% block preheader %}Voici votre code {{ label }} Senta'a.{% endblock %}
+{% block title %}Votre code Senta'a {{ label }}{% endblock %}
+{% block preheader %}Voici votre code Senta'a {{ label }}.{% endblock %}
 
 {% block content %}
 <p style="margin:0 0 16px;">Bonjour,</p>
-<p style="margin:0 0 20px;">Voici votre code {{ label }} Senta'a :</p>
+<p style="margin:0 0 20px;">Voici votre code Senta'a {{ label }} :</p>
 
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 20px;">
   <tr>
@@ -15,6 +15,6 @@
   </tr>
 </table>
 
-<p style="margin:0 0 8px;">Ce code expire dans 5 minutes.</p>
+<p style="margin:0 0 8px;">Ce code expire dans 5 minutes. Ne le communiquez à personne.</p>
 <p style="margin:0;color:#8A9299;font-size:13px;">Si vous n'êtes pas à l'origine de cette demande, ignorez cet email — votre compte reste protégé.</p>
 {% endblock %}

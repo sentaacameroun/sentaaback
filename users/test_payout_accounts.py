@@ -1,8 +1,10 @@
 """Comptes de paiement (SPEC-02) : vérification par code, activation, accès."""
 
+import re
 from decimal import Decimal
 from unittest.mock import patch
 
+from django.core import mail
 from django.core.cache import cache
 from django.db import IntegrityError
 from django.db import transaction
@@ -25,13 +27,23 @@ NUMBER = "+237670000000"
 class PayoutAccountTests(APITestCase):
     def setUp(self):
         cache.clear()
-        self.user = User.objects.create_user("+237671100001", first_name="Vendeur")
-        self.other = User.objects.create_user("+237671100002", first_name="Autre")
+        self.user = User.objects.create_user(
+            "+237671100001", first_name="Vendeur", email="vendeur@example.com"
+        )
+        self.other = User.objects.create_user(
+            "+237671100002", first_name="Autre", email="autre@example.com"
+        )
         self.client.force_authenticate(self.user)
+
+    def post(self, msisdn=NUMBER, operator="mtn", **extra):
+        return self.client.post(
+            URL,
+            {"operator": operator, "msisdn": msisdn, "msisdn_confirm": msisdn, **extra},
+        )
 
     def add(self, msisdn=NUMBER, operator="mtn", expected=201):
         with patch("users.services.otpservice.secrets.randbelow", return_value=123456):
-            response = self.client.post(URL, {"operator": operator, "msisdn": msisdn})
+            response = self.post(msisdn, operator)
         self.assertEqual(response.status_code, expected, response.data)
         return response.data
 
@@ -52,22 +64,64 @@ class PayoutAccountTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.data["is_verified"] and response.data["is_default"])
 
-    def test_code_goes_to_the_declared_number(self):
+    def test_code_goes_to_the_member_email_with_the_number_to_check(self):
+        response = self.post()
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(mail.outbox[-1].to, ["vendeur@example.com"])
+        body = mail.outbox[-1].body
+        self.assertIn("MTN MoMo +237 6 70 00 00 00", body)
+        code = re.search(r"\b\d{6}\b", body).group()
+        self.assertEqual(self.verify(response.data["id"], code).status_code, 200)
+        self.assertEqual(PayoutAccount.objects.get().verified_by, "email")
+
+    def test_number_must_be_typed_twice(self):
+        for confirm in ("+237670000001", "", None):
+            with self.subTest(confirm=confirm):
+                payload = {"operator": "mtn", "msisdn": NUMBER}
+                if confirm is not None:
+                    payload["msisdn_confirm"] = confirm
+                response = self.client.post(URL, payload)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("msisdn_confirm", response.data)
+        self.assertFalse(PayoutAccount.objects.exists())
+        self.assertEqual(mail.outbox, [])
+
+    def test_member_without_email_is_told_to_add_one(self):
+        User.objects.filter(pk=self.user.pk).update(email=None)
+        self.user.refresh_from_db()
+        response = self.post()
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("email", response.data["error"])
+
+    @override_settings(PAYOUT_ACCOUNT_CODE_CHANNEL="sms", SMS_BACKEND="twilio")
+    def test_code_goes_to_the_number_once_sms_is_enabled(self):
         with (
-            override_settings(SMS_BACKEND="twilio"),
             patch("users.services.otpservice.TwilioSMSService.send_sms") as sms,
+            patch("users.services.otpservice.secrets.randbelow", return_value=123456),
         ):
-            self.client.post(URL, {"operator": "mtn", "msisdn": NUMBER})
+            account_id = self.post().data["id"]
         self.assertEqual(sms.call_args.args[0], NUMBER)
+        self.assertEqual(mail.outbox, [])
+        self.verify(account_id)
+        self.assertEqual(PayoutAccount.objects.get().verified_by, "sms")
 
     def test_login_and_account_codes_are_not_interchangeable(self):
-        # Le numéro déclaré est aussi le numéro de téléphone d'un autre membre.
-        data = self.add(msisdn=str(self.other.phone_number))
-        self.assertFalse(OTPService.verify_otp(str(self.other.phone_number), "123456"))
+        data = self.add()
+        login = self.client.post(
+            "/api/otp-verify/", {"email": self.user.email, "otp_code": "123456"}
+        )
+        self.assertEqual(login.status_code, 400)
 
         with patch("users.services.otpservice.secrets.randbelow", return_value=654321):
-            OTPService.generate_otp(str(self.other.phone_number))
+            OTPService.generate_otp(self.user.email, channel="email")
         self.assertEqual(self.verify(data["id"], "654321").status_code, 400)
+
+    def test_code_of_one_account_does_not_verify_another(self):
+        self.add()
+        with patch("users.services.otpservice.secrets.randbelow", return_value=654321):
+            second = self.post("+237690000000", "orange").data
+        self.assertEqual(self.verify(second["id"], "123456").status_code, 400)
 
     def test_new_verified_account_replaces_the_previous_one(self):
         first = self.add()
@@ -101,23 +155,22 @@ class PayoutAccountTests(APITestCase):
             {"operator": "mtn", "msisdn": "123"},
             {"operator": "mtn"},
         ):
+            payload["msisdn_confirm"] = payload.get("msisdn", "")
             with self.subTest(payload=payload):
                 self.assertEqual(self.client.post(URL, payload).status_code, 400)
 
     def test_client_cannot_mark_an_account_verified(self):
-        self.client.post(
-            URL,
-            {
-                "operator": "mtn",
-                "msisdn": NUMBER,
-                "is_default": True,
-                "verified_at": "2026-01-01T00:00:00Z",
-                "user": str(self.other.pk),
-            },
+        self.post(
+            is_default=True,
+            verified_at="2026-01-01T00:00:00Z",
+            verified_by="sms",
+            user=str(self.other.pk),
         )
         account = PayoutAccount.objects.get()
         self.assertEqual(account.user, self.user)
-        self.assertFalse(account.is_default or account.verified_at)
+        self.assertFalse(
+            account.is_default or account.verified_at or account.verified_by
+        )
 
     def test_accounts_of_others_are_out_of_reach(self):
         data = self.add()
@@ -135,24 +188,24 @@ class PayoutAccountTests(APITestCase):
         self.assertEqual(self.client.patch(url, {}).status_code, 405)
         self.assertEqual(self.client.delete(url).status_code, 405)
 
-    def test_sms_quota(self):
-        # Par membre, même en changeant de numéro à chaque envoi.
-        codes = [
-            self.client.post(
-                URL, {"operator": "mtn", "msisdn": f"+2376700000{i:02d}"}
-            ).status_code
-            for i in range(11)
-        ]
+    @override_settings(OTP_SENDS_PER_WINDOW=100, OTP_SENDS_PER_DAY=100)
+    def test_quota_per_member(self):
+        # Même en changeant de numéro à chaque envoi.
+        codes = [self.post(f"+2376700000{i:02d}").status_code for i in range(11)]
         self.assertEqual(codes[-1], 429)
         self.assertNotIn(429, codes[:10])
 
+    def test_quota_per_mailbox(self):
+        codes = [self.post(f"+2376700000{i:02d}").status_code for i in range(4)]
+        self.assertEqual(codes, [201, 201, 201, 429])
+
+    @override_settings(PAYOUT_ACCOUNT_CODE_CHANNEL="sms")
     def test_sms_quota_per_number(self):
-        # Par numéro, même en changeant de compte (SPEC-05, R-47).
+        # Même en changeant de compte (SPEC-05, R-47).
         for _ in range(3):
-            self.client.post(URL, {"operator": "mtn", "msisdn": NUMBER})
+            self.post()
         self.client.force_authenticate(self.other)
-        response = self.client.post(URL, {"operator": "mtn", "msisdn": NUMBER})
-        self.assertEqual(response.status_code, 429)
+        self.assertEqual(self.post().status_code, 429)
 
     def test_guessing_the_code_blocks_the_verification(self):
         data = self.add()

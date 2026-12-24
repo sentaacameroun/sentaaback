@@ -36,6 +36,7 @@ from users.services.accounts import send_email_change_code
 from users.services.accounts import send_login_code
 from users.services.otpservice import OTPSendError
 from users.services.payoutaccounts import AccountNotVerified
+from users.services.payoutaccounts import MissingEmail
 from users.services.payoutaccounts import activate_account
 from users.services.payoutaccounts import send_verification_code
 from users.services.payoutaccounts import verify_account
@@ -310,6 +311,13 @@ class ApplyCourierView(APIView):
         )
 
 
+def _missing_email():
+    return Response(
+        {"error": "Ajoute d'abord un email à ton compte : il reçoit le code."},
+        status=400,
+    )
+
+
 @extend_schema(tags=["Comptes de paiement"])
 class PayoutAccountViewSet(
     mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet
@@ -330,10 +338,10 @@ class PayoutAccountViewSet(
         return PayoutAccount.objects.filter(user=self.request.user)
 
     def get_throttles(self):
-        # Chaque envoi coûte un SMS vers un numéro choisi par l'appelant : quota serré.
+        # Chaque demande envoie un message (payant par SMS) : quota serré.
         scope = {
-            "create": "payout_account_sms",
-            "request_otp": "payout_account_sms",
+            "create": "payout_account_code",
+            "request_otp": "payout_account_code",
             "verify": "otp",
         }.get(self.action)
         if scope is None:
@@ -344,13 +352,15 @@ class PayoutAccountViewSet(
     def _send_code(self, account, success_status):
         try:
             send_verification_code(account)
+        except MissingEmail:
+            return _missing_email()
         except OTPSendError:
             return Response(
                 {"error": "Échec de l'envoi du code, réessayez."}, status=502
             )
         return Response(self.get_serializer(account).data, status=success_status)
 
-    @extend_schema(summary="Ajouter un compte (envoie un code sur ce numéro)")
+    @extend_schema(summary="Ajouter un compte (envoie un code pour le confirmer)")
     def create(self, request):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -381,7 +391,11 @@ class PayoutAccountViewSet(
         account = self.get_object()
         serializer = PayoutAccountVerifySerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        if not verify_account(account, serializer.validated_data["otp_code"]):
+        try:
+            verified = verify_account(account, serializer.validated_data["otp_code"])
+        except MissingEmail:
+            return _missing_email()
+        if not verified:
             return Response({"error": "Code invalide ou expiré."}, status=400)
         return Response(self.get_serializer(account).data)
 
